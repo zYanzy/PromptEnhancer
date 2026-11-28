@@ -426,11 +426,12 @@ async function runEnhance(forceFresh = false) {
     }
     if (data.methodUsed === "workbuddy") {
       const intentLabel = { question: "问答排查", build: "开发修复", refactor: "重构", general: "通用" };
-      showToast(
-        `已通过 WorkBuddy 完成增强（${intentLabel[data.intent] || "通用"}）`
-      );
+      const meta = [data.model, intentLabel[data.intent] || "通用"].filter(Boolean).join(" · ");
+      showToast(`已通过 WorkBuddy 完成增强（${meta}）`);
     } else if (data.methodUsed === "llm") {
-      showToast("已通过 AI + 项目上下文完成增强");
+      showToast(
+        data.model ? `已通过 AI（${data.model}）+ 项目上下文完成增强` : "已通过 AI + 项目上下文完成增强"
+      );
     } else if (data.fallback) {
       showToast(`已回落本地增强：${data.fallback.message}`, true);
     } else {
@@ -504,10 +505,36 @@ els.settingsToggle.addEventListener("click", () => {
   }
 });
 
-els.wbModelSelect.addEventListener("change", () => {
+els.wbModelSelect.addEventListener("change", async () => {
   syncCustomModelInputVisibility();
-  if (els.wbModelSelect.value === "__custom__") {
+  const selected = els.wbModelSelect.value;
+  if (selected === "__custom__") {
     els.wbModelInput.focus();
+    return;
+  }
+
+  els.wbModelSelect.disabled = true;
+  try {
+    const res = await app.callServerTool({
+      name: "app_save_settings",
+      arguments: { workbuddyModel: selected },
+    });
+    const data = parseToolJson(res);
+    if (res.isError) {
+      showToast(data.message || "切换模型保存失败", true);
+      renderWorkbuddyModels(state.workbuddyModels, state.savedWorkbuddyModel);
+      return;
+    }
+    state.savedWorkbuddyModel = selected;
+    if (data.settings) {
+      renderWorkspaceInfo(data.scan, data.settings);
+    }
+    showToast(selected ? `已切换并保存模型：${selected}` : "已切换并保存：跟随 CLI 默认");
+  } catch (err) {
+    showToast(`切换模型保存失败: ${err.message}`, true);
+    renderWorkbuddyModels(state.workbuddyModels, state.savedWorkbuddyModel);
+  } finally {
+    els.wbModelSelect.disabled = false;
   }
 });
 

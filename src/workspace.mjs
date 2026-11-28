@@ -415,95 +415,138 @@ export async function scanWorkspace(workspacePath, prompt = "") {
   };
 }
 
+const LOCAL_INTENT_CONFIG = {
+  question: {
+    noScanIntro: "请针对以下问题给出明确解答：",
+    scanIntro: (name) => `请结合项目 \`${name}\` 的现状解答以下问题：`,
+    constraints: [
+      "仅基于真实代码与事实作答，不修改任何文件或代码。",
+      "严格围绕当前问题展开，不编造未核实的文件路径、符号或行为。",
+    ],
+    output: "给出明确结论及支撑依据（如涉及源码，附实际文件路径或关键位置）。",
+  },
+  build: {
+    noScanIntro: "请明确实现并交付以下需求：",
+    scanIntro: (name) => `请结合项目 \`${name}\` 的现状完成以下需求：`,
+    constraints: [
+      "聚焦当前需求范围，不破坏既有功能与公开接口行为。",
+      "不引入无关改动，保留现有注释与代码风格；若涉及规范文件，须遵循其中约定。",
+    ],
+    output: "交付满足目标的完整结果，并简要说明涉及的文件及边界处理。",
+  },
+  refactor: {
+    noScanIntro: "请围绕以下重构目标调整代码结构：",
+    scanIntro: (name) => `请结合项目 \`${name}\` 的现状完成以下结构重构：`,
+    constraints: [
+      "严格限定在本次重构范围内，保持既有外部行为与公开接口语义不变。",
+      "不顺手修改范围外无关逻辑，保留现有注释与既有约定。",
+    ],
+    output: "说明结构调整范围、涉及文件及行为一致性结果。",
+  },
+  general: {
+    noScanIntro: "请围绕以下诉求提供明确结果：",
+    scanIntro: (name) => `请结合项目 \`${name}\` 的现状处理以下诉求：`,
+    constraints: [
+      "严格保持原意与当前主题不变，不扩展无关范围或引入未确认假设。",
+      "仅引用真实存在的项目信息与既有约定。",
+    ],
+    output: "给出简洁、完整且直接对应目标的结果说明。",
+  },
+};
+
 export function enhanceLocally(rawPrompt, scan) {
-  const cleanPrompt = rawPrompt.trim();
-  if (!scan.valid) {
-    return [
-      `请完成以下任务，并先检查当前目录结构与关键配置文件后再修改代码：`,
-      ``,
-      `### 1. 任务目标`,
-      cleanPrompt,
-      ``,
-      `### 2. 执行约束`,
-      `- 先定位并阅读相关源码与类型定义，禁止凭猜测修改接口或符号名。`,
-      `- 保持改动聚焦于本次需求，不顺手重构无关代码，保留既有注释与风格。`,
-      ``,
-      `### 3. 验收要求`,
-      `- 修改完成后运行项目对应的构建、Lint 或单元测试，确认全部通过后汇报修改文件与测试输出。`,
-    ].join("\n");
-  }
+  const cleanPrompt = String(rawPrompt || "").trim();
+  const intent = classifyIntent(cleanPrompt);
+  const cfg = LOCAL_INTENT_CONFIG[intent] || LOCAL_INTENT_CONFIG.general;
 
   const lines = [
-    `请结合当前项目 \`${scan.projectName}\` 的代码现状完成以下任务：`,
-    ``,
-    `### 1. 任务目标`,
+    scan?.valid ? cfg.scanIntro(scan.projectName) : cfg.noScanIntro,
+    "",
+    "### 目标",
     cleanPrompt,
-    ``,
-    `### 2. 项目上下文`,
   ];
 
-  if (scan.techStack.length) {
-    lines.push(`- **技术栈**：${scan.techStack.join(" / ")}`);
-  }
-  if (scan.ruleFiles.length) {
-    lines.push(`- **项目规范文件**：请遵循 ${scan.ruleFiles.map((f) => `\`${f}\``).join("、")} 中的既有约定。`);
-  }
-  if (scan.gitChanged.length) {
-    lines.push(`- **当前未提交变更**：${scan.gitChanged.slice(0, 6).map((g) => `\`${g}\``).join("，")}`);
-  }
-  if (scan.matchedFiles.length) {
-    lines.push(`- **建议优先检查的相关文件**：`);
-    for (const f of scan.matchedFiles) {
-      lines.push(`  - \`${f}\``);
+  if (scan?.valid) {
+    lines.push("", "### 范围");
+    if (scan.techStack?.length) {
+      lines.push(`- **技术栈**：${scan.techStack.join(" / ")}`);
     }
-  } else if (scan.tree.length) {
-    lines.push(`- **项目顶层结构参考**：${scan.tree.slice(0, 14).map((t) => `\`${t}\``).join("、")}`);
+    if (scan.ruleFiles?.length) {
+      lines.push(`- **既有规范**：遵循 ${scan.ruleFiles.map((f) => `\`${f}\``).join("、")} 中的约定`);
+    }
+    if (scan.matchedFiles?.length) {
+      lines.push(`- **相关文件**：${scan.matchedFiles.map((f) => `\`${f}\``).join("、")}`);
+    } else if (scan.tree?.length) {
+      lines.push(`- **项目结构**：${scan.tree.slice(0, 12).map((t) => `\`${t}\``).join("、")}`);
+    }
+    if (scan.gitChanged?.length) {
+      lines.push(`- **当前未提交变更**：${scan.gitChanged.slice(0, 6).map((g) => `\`${g}\``).join("，")}`);
+    }
   }
 
-  lines.push(
-    ``,
-    `### 3. 修改约束`,
-    `- 动工前先阅读上述关联文件，核实真实路径、函数签名与边界条件。`,
-    `- 仅做与任务直接相关的精准修改，不引入无关改动，保留现有注释与文档。`,
-    ``,
-    `### 4. 验证与交付`
-  );
-
-  if (scan.verifyCommands.length) {
-    lines.push(`- 改动完成后请执行验证命令：${scan.verifyCommands.map((c) => `\`${c}\``).join("、")}，确保全部通过。`);
-  } else {
-    lines.push(`- 改动完成后请运行项目对应的构建与测试检查，确认无报错。`);
+  lines.push("", "### 关键限制");
+  for (const item of cfg.constraints) {
+    lines.push(`- ${item}`);
   }
-  lines.push(`- 汇报时仅陈述实际修改的文件路径及验证命令的真实输出。`);
+
+  lines.push("", "### 期望输出", `- ${cfg.output}`);
 
   return lines.join("\n");
 }
 
-function buildLlmSystemPrompt() {
+function buildScopeContextParts(scan, { includePath = false, treeLimit = 24 } = {}) {
+  const parts = [];
+  if (scan?.valid) {
+    parts.push(`## 项目名称\n${scan.projectName}`);
+    if (includePath && scan.workspacePath) parts.push(`## 项目路径\n${scan.workspacePath}`);
+    if (scan.techStack?.length) parts.push(`## 技术栈\n${scan.techStack.join(" / ")}`);
+    if (scan.ruleFiles?.length) parts.push(`## 项目规范文件\n${scan.ruleFiles.join(", ")}`);
+    if (scan.rulesSnippet) {
+      parts.push(`## 项目规范摘录（来自 ${scan.ruleFiles[0] || "规则文件"}）\n${scan.rulesSnippet}`);
+    }
+    if (scan.matchedFiles?.length) {
+      parts.push(`## 相关候选文件\n${scan.matchedFiles.join("\n")}`);
+    } else if (scan.tree?.length) {
+      parts.push(`## 工作区目录概览\n${scan.tree.slice(0, treeLimit).join("\n")}`);
+    }
+    if (scan.gitChanged?.length) parts.push(`## Git 当前变更\n${scan.gitChanged.join("\n")}`);
+  } else {
+    parts.push(
+      "## 工作区状态\n未指定有效工作区目录。仅基于用户原始表达补充清晰的目标、范围、关键限制与期望输出，不要编造任何文件路径，也不要要求对方先检查目录结构。"
+    );
+  }
+  return parts;
+}
+
+function buildRewriteSystemPrompt() {
   return [
-    "你是一个资深软件架构师与提示词工程师。",
-    "你的唯一任务是：根据提供的工作区上下文（技术栈、目录结构、规则摘要、相关文件列表、可用测试命令）和用户的原始简短提示词，将其改写为一段结构清晰、精准、可直接发送给编程 AI Agent 执行的高质量提示词。",
-    "严格要求：",
-    "1. 只输出最终增强后的提示词正文，不要输出开场白、解释或多余的 Markdown 外层包裹。",
-    "2. 使用与用户原始提示词相同的语言（默认简体中文）。",
-    "3. 只引用上下文中真实出现过的文件路径和命令，严禁编造不存在的文件名或测试脚本。",
-    "4. 保持精炼、可落地，包含：明确目标、重点排查文件/上下文、边界约束、验收命令。",
+    "你是一个专业的问题澄清与提示词工程师。你的唯一任务是把用户的原始输入，改写为一段结构清晰、简洁、完整的提示词正文。",
+    "硬性规则：",
+    "1. 只输出最终增强后的提示词正文，不要输出开场白、解释、注释，也不要用 ``` 包裹整段。",
+    "2. 严格保持原意、主题与语言不变（默认与用户原始输入同语言），不擅自改变问题本身，也不把提问改成改代码或把改代码改成提问。",
+    "3. 只负责把问题和要求表达清晰，围绕「目标、范围、关键限制、期望输出」四要素做精炼补充。",
+    "4. 严禁加入任何实现步骤、排查流程、操作指导、工具或命令选择，或任何教智能体如何完成任务的内容（例如禁止出现“先阅读/先检查/第一步/第二步/运行命令/使用某工具”等过程性指令）。",
+    "5. 若上下文提供了真实项目与文件信息，仅在有助于界定范围与限制时自然引用真实路径；严禁编造不存在的文件名、符号或配置。",
+    "6. 保持简洁、完整、无空话套话（控制在 250–350 字以内）。",
   ].join("\n");
 }
 
-function buildLlmUserPayload(rawPrompt, scan) {
-  const parts = [`## 用户原始提示词\n${rawPrompt.trim()}`];
-  if (scan.valid) {
-    parts.push(`## 项目名称\n${scan.projectName}`);
-    if (scan.techStack.length) parts.push(`## 技术栈\n${scan.techStack.join(", ")}`);
-    if (scan.verifyCommands.length) parts.push(`## 可用校验命令\n${scan.verifyCommands.join(", ")}`);
-    if (scan.matchedFiles.length) parts.push(`## 高相关候选文件\n${scan.matchedFiles.join("\n")}`);
-    if (scan.tree.length) parts.push(`## 工作区目录概览\n${scan.tree.slice(0, 40).join("\n")}`);
-    if (scan.rulesSnippet) parts.push(`## 项目规则摘录\n${scan.rulesSnippet}`);
-    if (scan.gitChanged.length) parts.push(`## Git 当前变更\n${scan.gitChanged.join("\n")}`);
-  } else {
-    parts.push("## 工作区状态\n未指定有效工作区目录，请基于通用软件工程最佳实践增强提示词。");
-  }
+function buildLlmSystemPrompt(intent) {
+  return [
+    buildRewriteSystemPrompt(),
+    "",
+    `当前判定意图：${INTENT_LABEL[intent]}`,
+    ...INTENT_RULES[intent].map((rule) => `- ${rule}`),
+  ].join("\n");
+}
+
+function buildLlmUserPayload(rawPrompt, scan, intent) {
+  const parts = [
+    `## 用户原始输入\n${String(rawPrompt || "").trim()}`,
+    `## 判定意图\n${INTENT_LABEL[intent]}`,
+    ...buildScopeContextParts(scan, { includePath: false, treeLimit: 32 }),
+    "## 输出\n直接给出简洁、完整的增强后提示词正文（不要整体包在代码块里）。",
+  ];
   return parts.join("\n\n");
 }
 
@@ -512,8 +555,9 @@ export async function enhanceWithLlm(rawPrompt, scan, settings) {
   if (!apiKey) {
     throw new Error("未配置 API Key，请先在设置中填写 API Key 或切换为本地上下文模式。");
   }
-  const sys = buildLlmSystemPrompt();
-  const userContent = buildLlmUserPayload(rawPrompt, scan);
+  const intent = classifyIntent(rawPrompt);
+  const sys = buildLlmSystemPrompt(intent);
+  const userContent = buildLlmUserPayload(rawPrompt, scan, intent);
   const provider = settings.provider || "gemini";
 
   if (provider === "gemini") {
@@ -1186,76 +1230,45 @@ export function classifyIntent(rawPrompt) {
 }
 
 const INTENT_LABEL = {
-  question: "问答 / 问题排查（用户要的是解释与结论，不是改代码）",
-  build: "代码开发 / 缺陷修复（用户要的是一份可执行的改动方案）",
-  refactor: "重构（用户要的是范围受控的结构调整）",
-  general: "通用需求",
+  question: "问答 / 原因分析（用户需要清晰解答与结论，不修改代码）",
+  build: "功能开发 / 问题修复（用户需要明确的交付目标与范围边界）",
+  refactor: "结构重构（用户需要范围受控的结构调整目标）",
+  general: "通用诉求",
 };
 
 const INTENT_RULES = {
   question: [
-    "这是一条「问答 / 排查」类输入。绝对不要把它写成改代码的任务书。",
-    "改写目标：让被提问的 AI 先定位事实、再给结论。",
-    "必须包含：想确认的具体事实或现象、需要优先查看的项目文件（只引用上下文中真实出现的路径）、判断依据、以及回答应给出的结论形式（根因 / 结论 + 支撑证据）。",
-    "允许要求它「先读文件再回答」，但不要要求它修改任何代码。",
+    "这是一条「问答 / 分析」类输入，绝对不要改写成修改代码或执行任务的指令。",
+    "仅明确：待解答的核心问题、涉及的项目或文件范围（只引用上下文真实路径）、关键限制（只做分析说明，不修改代码、不编造未核实事实）与期望输出（明确结论及依据）。",
+    "严禁写排查步骤、分析流程或操作指导。",
   ],
   build: [
-    "这是一条「代码开发 / 修复」类输入。",
-    "必须包含：明确的目标行为、需要改动或优先排查的具体文件（路径必须真实存在于上下文中）、不可破坏的既有行为、边界约束、以及可执行的验收命令。",
-    "要求先阅读相关源码与类型定义，禁止凭猜测发明不存在的符号或文件。",
+    "这是一条「功能开发 / 问题修复」类输入。",
+    "仅明确：要达成的具体目标或要解决的问题、涉及的项目与文件范围（只引用上下文真实路径）、关键限制（聚焦目标、不破坏既有行为、不引入无关改动）与期望输出。",
+    "严禁写实现步骤、代码改法建议、工具选择或命令行验收指导。",
   ],
   refactor: [
     "这是一条「重构」类输入。",
-    "必须包含：重构范围边界（哪些文件/模块在内、哪些明确不动）、必须保持不变的外部行为、分步执行顺序、以及每一步之后的验证方式。",
-    "禁止顺手改无关代码，禁止改变公开 API 的语义。",
+    "仅明确：重构目标、范围边界（涉及哪些模块/文件、不触碰范围外部分）、关键限制（保持外部行为与既有接口语义不变）与期望输出。",
+    "严禁写分步计划、操作指导或工具/命令选择。",
   ],
   general: [
-    "这是一条通用需求。按「目标 → 上下文 → 约束 → 验收」四段式改写。",
-    "只引用上下文中真实存在的文件与命令。",
+    "这是一条通用诉求，按「目标、范围、关键限制、期望输出」进行精炼梳理，保持原意、主题与语言不变。",
+    "严禁加入实现步骤、操作指导或工具选择。",
   ],
 };
 
 /* ------------------------ prompt assembly ------------------------ */
 
 function buildWorkBuddyInstructions(rawPrompt, scan, intent) {
-  const parts = [];
-
-  parts.push(
-    [
-      "你是资深软件架构师与提示词工程师。你的唯一任务是把用户那句简短的中文需求，改写为一段可直接发送给编程 AI Agent 执行的高质量提示词。",
-      "",
-      "硬性规则：",
-      "1. 只输出改写后的提示词正文。不要开场白、不要解释你在做什么、不要用 ``` 包裹整段。",
-      "2. 使用与用户原始输入相同的语言（默认简体中文）。",
-      "3. 只能引用下面上下文里真实出现过的文件路径、目录、命令；严禁编造不存在的文件名、函数名或 npm script。",
-      "4. 保持精炼可执行，不要写空话套话，不要超过 400 字。",
-      "5. 不要把用户的意图升级或降级：问答就是问答，改代码就是改代码。",
-    ].join("\n")
-  );
-
-  parts.push(`## 用户原始输入\n${String(rawPrompt || "").trim()}`);
-  parts.push(`## 判定意图\n${INTENT_LABEL[intent]}`);
-  parts.push(`## 本次改写的硬性要求\n${INTENT_RULES[intent].map((l) => `- ${l}`).join("\n")}`);
-
-  if (scan?.valid) {
-    parts.push(`## 项目名称\n${scan.projectName}`);
-    parts.push(`## 项目路径\n${scan.workspacePath}`);
-    if (scan.techStack?.length) parts.push(`## 技术栈\n${scan.techStack.join(" / ")}`);
-    if (scan.ruleFiles?.length) parts.push(`## 项目规范文件\n${scan.ruleFiles.join(", ")}`);
-    if (scan.rulesSnippet) {
-      parts.push(`## 项目规范摘录（来自 ${scan.ruleFiles[0] || "规则文件"}）\n${scan.rulesSnippet}`);
-    }
-    if (scan.matchedFiles?.length) parts.push(`## 高相关候选文件\n${scan.matchedFiles.join("\n")}`);
-    else if (scan.tree?.length) parts.push(`## 工作区顶层结构\n${scan.tree.slice(0, 24).join("\n")}`);
-    if (scan.gitChanged?.length) parts.push(`## Git 当前未提交变更\n${scan.gitChanged.join("\n")}`);
-    if (scan.verifyCommands?.length) parts.push(`## 可用校验命令\n${scan.verifyCommands.join(", ")}`);
-  } else {
-    parts.push(
-      "## 工作区状态\n未检测到有效工作区目录。不要编造任何具体文件路径，改写时只保留通用工程约束，并明确要求执行方先自行确认项目结构。"
-    );
-  }
-
-  parts.push("## 输出\n直接给出改写后的提示词正文（Markdown 结构可用，但不要整体包在代码块里）。");
+  const parts = [
+    buildRewriteSystemPrompt(),
+    `## 用户原始输入\n${String(rawPrompt || "").trim()}`,
+    `## 判定意图\n${INTENT_LABEL[intent]}`,
+    `## 本次改写的硬性要求\n${INTENT_RULES[intent].map((l) => `- ${l}`).join("\n")}`,
+    ...buildScopeContextParts(scan, { includePath: true, treeLimit: 24 }),
+    "## 输出\n直接给出简洁、完整的增强后提示词正文（不要整体包在代码块里）。",
+  ];
   return parts.join("\n\n");
 }
 
@@ -1346,6 +1359,43 @@ function isAuthFailure(text) {
   );
 }
 
+function extractCliModel(stdout) {
+  const raw = String(stdout || "").trim();
+  if (!raw) return "";
+  const scanItem = (item) => {
+    if (!item || typeof item !== "object") return "";
+    if (typeof item.model === "string" && item.model.trim()) return item.model.trim();
+    if (typeof item.message?.model === "string" && item.message.model.trim()) {
+      return item.message.model.trim();
+    }
+    if (item.modelUsage && typeof item.modelUsage === "object") {
+      const firstKey = Object.keys(item.modelUsage).find((k) => k && k.trim());
+      if (firstKey) return firstKey.trim();
+    }
+    return "";
+  };
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (let i = parsed.length - 1; i >= 0; i -= 1) {
+        const item = parsed[i];
+        if (item?.role === "assistant" || item?.type === "result") {
+          const hit = scanItem(item);
+          if (hit) return hit;
+        }
+      }
+      for (let i = parsed.length - 1; i >= 0; i -= 1) {
+        const hit = scanItem(parsed[i]);
+        if (hit) return hit;
+      }
+      return "";
+    }
+    return scanItem(parsed);
+  } catch {
+    return "";
+  }
+}
+
 async function runEnhanceWithDescriptor(descriptor, instructions, intent, cwd, settings) {
   const args = [
     "-p",
@@ -1408,7 +1458,8 @@ async function runEnhanceWithDescriptor(descriptor, instructions, intent, cwd, s
     );
   }
 
-  return { prompt: text, intent, cliPath: descriptor.cliPath, ms: res.ms };
+  const reportedModel = extractCliModel(res.stdout) || model || "";
+  return { prompt: text, intent, model: reportedModel, cliPath: descriptor.cliPath, ms: res.ms };
 }
 
 /**

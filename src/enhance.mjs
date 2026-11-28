@@ -61,6 +61,7 @@ export async function enhancePromptChain({
         enhancedPrompt: r.prompt,
         methodUsed: "workbuddy",
         intent: r.intent,
+        model: r.model || cfg.workbuddyModel || "",
         cliPath: r.cliPath,
         durationMs: r.ms,
         scan,
@@ -83,10 +84,12 @@ export async function enhancePromptChain({
   if (wantLlm) {
     try {
       const enhancedPrompt = await enhanceWithLlm(prompt, scan, cfg);
+      const llmModel = cfg.model || ((cfg.provider || "gemini") === "gemini" ? "gemini-2.5-flash" : "gpt-4o-mini");
       return {
         ok: true,
         enhancedPrompt,
         methodUsed: "llm",
+        model: llmModel,
         durationMs: Date.now() - startedAt,
         scan,
         fallback,

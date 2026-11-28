@@ -345,6 +345,7 @@ registerAppTool(
       fallback: result.fallback,
     };
     if (result.intent) structuredContent.intent = result.intent;
+    if (result.model) structuredContent.model = result.model;
     if (result.cliPath) structuredContent.cliPath = result.cliPath;
     if (result.durationMs) structuredContent.durationMs = result.durationMs;
 

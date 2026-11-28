@@ -1,0 +1,1510 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+
+const execFileAsync = promisify(execFile);
+
+const IS_WINDOWS = process.platform === "win32";
+
+const IGNORE_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  "out",
+  ".next",
+  ".nuxt",
+  ".venv",
+  "venv",
+  "__pycache__",
+  "target",
+  ".turbo",
+  ".cache",
+  "coverage",
+]);
+
+const DEFAULT_SETTINGS = {
+  mode: "auto",
+  provider: "gemini",
+  apiBase: "",
+  model: "",
+  apiKey: "",
+  workspacePath: "",
+  workbuddyCliPath: "",
+  workbuddyModel: "",
+  workbuddyTimeoutMs: "",
+  workbuddyAuthToken: "",
+  recentWorkspaces: "",
+};
+
+// Runtime (non-persisted) cache so `auto` mode does not re-pay an 8s CLI spawn
+// on every keystroke when the local CLI is simply not logged in.
+const workbuddyRuntime = {
+  probe: null,
+  probeAt: 0,
+  models: null,
+  modelsAt: 0,
+  authState: "unknown", // "unknown" | "ok" | "auth_required" | "error"
+  authMessage: "",
+  authAt: 0,
+  lastError: "",
+};
+const PROBE_TTL_MS = 60_000;
+const MODELS_TTL_MS = 10 * 60_000;
+const AUTH_TTL_MS = 5 * 60_000;
+
+export function loadSettings(dataDir) {
+  try {
+    const file = path.join(dataDir, "settings.json");
+    if (!fs.existsSync(file)) return { ...DEFAULT_SETTINGS };
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    return { ...DEFAULT_SETTINGS, ...parsed };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+export function saveSettings(dataDir, patch) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const current = loadSettings(dataDir);
+  const next = { ...current };
+  for (const key of Object.keys(DEFAULT_SETTINGS)) {
+    if (patch[key] !== undefined) {
+      if ((key === "apiKey" || key === "workbuddyAuthToken") && patch[key] === "__KEEP__") continue;
+      next[key] = typeof patch[key] === "string" ? patch[key].trim() : patch[key];
+    }
+  }
+  fs.writeFileSync(path.join(dataDir, "settings.json"), JSON.stringify(next, null, 2), "utf8");
+  return next;
+}
+
+export function publicSettings(settings, extra = {}) {
+  return {
+    mode: settings.mode || "auto",
+    provider: settings.provider || "gemini",
+    apiBase: settings.apiBase || "",
+    model: settings.model || "",
+    hasApiKey: Boolean(settings.apiKey),
+    workspacePath: settings.workspacePath || "",
+    workbuddyCliPath: settings.workbuddyCliPath || "",
+    workbuddyModel: settings.workbuddyModel || "",
+    workbuddyTimeoutMs: settings.workbuddyTimeoutMs || "",
+    hasWorkbuddyAuthToken: Boolean(settings.workbuddyAuthToken),
+    workbuddy: extra.workbuddy || null,
+    workbuddyModels: extra.workbuddyModels || [],
+    suggestedWorkspaces: extra.suggestedWorkspaces || [],
+  };
+}
+
+function uriToFsPath(uri) {
+  if (!uri || typeof uri !== "string") return "";
+  try {
+    if (uri.startsWith("file://")) {
+      return fileURLToPath(uri);
+    }
+  } catch {
+    // Fallback below
+  }
+  return uri;
+}
+
+function isValidDir(dirPath) {
+  if (!dirPath) return false;
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isProjectRoot(dirPath) {
+  return (
+    isFile(path.join(dirPath, "package.json")) ||
+    isFile(path.join(dirPath, "pyproject.toml")) ||
+    isFile(path.join(dirPath, "Cargo.toml")) ||
+    isFile(path.join(dirPath, "go.mod")) ||
+    isDir(path.join(dirPath, ".git"))
+  );
+}
+
+/**
+ * Normalize a raw workspace candidate (strip matching quotes, convert file:// URI,
+ * expand ~/ or ~\, and map a file path to its parent directory).
+ */
+export function normalizeWorkspaceCandidate(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return "";
+  if (s.startsWith("file://")) {
+    s = uriToFsPath(s);
+  }
+  if (s === "~" || s.startsWith("~/") || s.startsWith("~\\")) {
+    s = path.join(os.homedir(), s.slice(1));
+  }
+  try {
+    const resolved = path.resolve(s);
+    const stat = fs.statSync(resolved);
+    if (stat.isDirectory()) return resolved;
+    if (stat.isFile()) return path.dirname(resolved);
+  } catch {
+    /* nonexistent or unreadable */
+  }
+  return "";
+}
+
+export async function resolveWorkspace(explicitPath, server, settings, pluginRoot) {
+  const inputDir = normalizeWorkspaceCandidate(explicitPath);
+  if (inputDir) {
+    return { path: inputDir, source: "input" };
+  }
+
+  try {
+    const caps = server?.server?.getClientCapabilities?.();
+    if (caps?.roots) {
+      const res = await Promise.race([
+        server.server.listRoots(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("roots timeout")), 1500)),
+      ]);
+      for (const root of res?.roots || []) {
+        const rootDir = normalizeWorkspaceCandidate(root?.uri);
+        if (rootDir) {
+          return { path: rootDir, source: "mcp-roots" };
+        }
+      }
+    }
+  } catch {
+    // Ignore client roots unavailability
+  }
+
+  const savedDir = normalizeWorkspaceCandidate(settings?.workspacePath);
+  if (savedDir) {
+    return { path: savedDir, source: "saved" };
+  }
+
+  for (const line of String(settings?.recentWorkspaces || "").split(/\r?\n/)) {
+    const recentDir = normalizeWorkspaceCandidate(line);
+    if (recentDir) {
+      return { path: recentDir, source: "recent" };
+    }
+  }
+
+  const cwd = normalizeWorkspaceCandidate(process.cwd());
+  if (cwd) {
+    const normCwd = IS_WINDOWS ? cwd.toLowerCase() : cwd;
+    const normHome = IS_WINDOWS ? path.resolve(os.homedir()).toLowerCase() : path.resolve(os.homedir());
+    const normPlugin = pluginRoot
+      ? (IS_WINDOWS ? path.resolve(pluginRoot).toLowerCase() : path.resolve(pluginRoot))
+      : "";
+    const isSystemDir = normCwd.endsWith("\\system32") || normCwd.endsWith("\\windows");
+    if (!isSystemDir && normCwd !== normHome) {
+      if (normCwd !== normPlugin || isProjectRoot(cwd)) {
+        return { path: cwd, source: "cwd" };
+      }
+    }
+  }
+  return { path: "", source: "none" };
+}
+
+function readTextSafe(filePath, maxChars = 2500) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return "";
+    const content = fs.readFileSync(filePath, "utf8");
+    return content.length > maxChars ? `${content.slice(0, maxChars)}\n...(已截断)` : content;
+  } catch {
+    return "";
+  }
+}
+
+function collectFiles(rootDir, maxFiles = 300, maxDepth = 4) {
+  const files = [];
+  const tree = [];
+
+  function walk(dir, depth, relPrefix) {
+    if (files.length >= maxFiles || depth > maxDepth) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => {
+      if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const entry of entries) {
+      if (files.length >= maxFiles) break;
+      if (IGNORE_DIRS.has(entry.name)) continue;
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (depth <= 2 && tree.length < 60) tree.push(`${rel}/`);
+        walk(path.join(dir, entry.name), depth + 1, rel);
+      } else if (entry.isFile()) {
+        files.push(rel);
+        if (depth <= 2 && tree.length < 60) tree.push(rel);
+      }
+    }
+  }
+
+  walk(rootDir, 0, "");
+  return { files, tree };
+}
+
+function extractKeywords(prompt) {
+  const tokens = new Set();
+  const raw = (prompt || "").toLowerCase();
+  for (const m of raw.matchAll(/[a-z0-9_.-]{2,}/g)) {
+    tokens.add(m[0]);
+  }
+  const zhMap = {
+    "登录": ["auth", "login", "session", "token", "user"],
+    "鉴权": ["auth", "jwt", "middleware", "guard", "permission"],
+    "权限": ["auth", "permission", "role", "rbac", "guard"],
+    "路由": ["route", "router", "pages", "app"],
+    "接口": ["api", "route", "controller", "handler", "service"],
+    "数据库": ["db", "prisma", "schema", "model", "migration", "sql"],
+    "测试": ["test", "spec", "__tests__"],
+    "样式": ["css", "scss", "style", "theme", "tailwind"],
+    "组件": ["component", "components", "ui"],
+    "配置": ["config", "settings", "env"],
+    "构建": ["build", "vite", "webpack", "tsconfig", "package.json"],
+    "分页": ["page", "pagination", "list", "query"],
+    "导出": ["export", "csv", "excel", "download"],
+  };
+  for (const [zh, enList] of Object.entries(zhMap)) {
+    if (raw.includes(zh)) {
+      enList.forEach((t) => tokens.add(t));
+    }
+  }
+  return [...tokens];
+}
+
+function rankMatchingFiles(files, keywords, limit = 8) {
+  if (!keywords.length) return files.slice(0, limit);
+  const scored = [];
+  for (const rel of files) {
+    const lower = rel.toLowerCase();
+    let score = 0;
+    for (const kw of keywords) {
+      if (lower.includes(kw)) {
+        score += lower.endsWith(`/${kw}`) || path.basename(lower, path.extname(lower)) === kw ? 3 : 1;
+      }
+    }
+    if (score > 0) scored.push({ rel, score });
+  }
+  scored.sort((a, b) => b.score - a.score || a.rel.length - b.rel.length);
+  return scored.slice(0, limit).map((s) => s.rel);
+}
+
+async function getGitStatus(workspacePath) {
+  try {
+    const { stdout } = await execFileAsync("git", ["status", "--short"], {
+      cwd: workspacePath,
+      timeout: 2000,
+    });
+    return stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(0, 15);
+  } catch {
+    return [];
+  }
+}
+
+export async function scanWorkspace(workspacePath, prompt = "") {
+  if (!isValidDir(workspacePath)) {
+    return {
+      valid: false,
+      workspacePath: "",
+      projectName: "",
+      techStack: [],
+      verifyCommands: [],
+      ruleFiles: [],
+      rulesSnippet: "",
+      tree: [],
+      matchedFiles: [],
+      gitChanged: [],
+    };
+  }
+
+  const projectName = path.basename(workspacePath);
+  const techStack = [];
+  const verifyCommands = [];
+  const ruleFiles = [];
+  let rulesSnippet = "";
+
+  for (const candidate of ["AGENTS.md", "GEMINI.md", "CLAUDE.md"]) {
+    const full = path.join(workspacePath, candidate);
+    if (fs.existsSync(full)) {
+      ruleFiles.push(candidate);
+      if (!rulesSnippet) {
+        rulesSnippet = readTextSafe(full, 1800);
+      }
+    }
+  }
+
+  const pkgPath = path.join(workspacePath, "package.json");
+  if (fs.existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+      const stackCandidates = [
+        ["next", "Next.js"],
+        ["react", "React"],
+        ["vue", "Vue"],
+        ["typescript", "TypeScript"],
+        ["vite", "Vite"],
+        ["tailwindcss", "Tailwind CSS"],
+        ["prisma", "Prisma"],
+        ["express", "Express"],
+        ["fastify", "Fastify"],
+        ["vitest", "Vitest"],
+        ["jest", "Jest"],
+      ];
+      for (const [dep, label] of stackCandidates) {
+        if (deps[dep]) techStack.push(label);
+      }
+      if (!techStack.length) techStack.push("Node.js");
+      const scripts = pkg.scripts || {};
+      for (const key of ["typecheck", "lint", "test", "build"]) {
+        if (scripts[key]) verifyCommands.push(`npm run ${key}`);
+      }
+    } catch {
+      techStack.push("Node.js");
+    }
+  }
+
+  if (fs.existsSync(path.join(workspacePath, "pyproject.toml"))) {
+    techStack.push("Python");
+    verifyCommands.push("pytest");
+  } else if (fs.existsSync(path.join(workspacePath, "requirements.txt"))) {
+    techStack.push("Python");
+  }
+  if (fs.existsSync(path.join(workspacePath, "Cargo.toml"))) {
+    techStack.push("Rust");
+    verifyCommands.push("cargo test");
+  }
+  if (fs.existsSync(path.join(workspacePath, "go.mod"))) {
+    techStack.push("Go");
+    verifyCommands.push("go test ./...");
+  }
+
+  const { files, tree } = collectFiles(workspacePath);
+  const keywords = extractKeywords(prompt);
+  const matchedFiles = rankMatchingFiles(files, keywords, 8);
+  const gitChanged = await getGitStatus(workspacePath);
+
+  return {
+    valid: true,
+    workspacePath,
+    projectName,
+    techStack: [...new Set(techStack)],
+    verifyCommands: [...new Set(verifyCommands)],
+    ruleFiles,
+    rulesSnippet,
+    tree,
+    matchedFiles,
+    gitChanged,
+  };
+}
+
+export function enhanceLocally(rawPrompt, scan) {
+  const cleanPrompt = rawPrompt.trim();
+  if (!scan.valid) {
+    return [
+      `请完成以下任务，并先检查当前目录结构与关键配置文件后再修改代码：`,
+      ``,
+      `### 1. 任务目标`,
+      cleanPrompt,
+      ``,
+      `### 2. 执行约束`,
+      `- 先定位并阅读相关源码与类型定义，禁止凭猜测修改接口或符号名。`,
+      `- 保持改动聚焦于本次需求，不顺手重构无关代码，保留既有注释与风格。`,
+      ``,
+      `### 3. 验收要求`,
+      `- 修改完成后运行项目对应的构建、Lint 或单元测试，确认全部通过后汇报修改文件与测试输出。`,
+    ].join("\n");
+  }
+
+  const lines = [
+    `请结合当前项目 \`${scan.projectName}\` 的代码现状完成以下任务：`,
+    ``,
+    `### 1. 任务目标`,
+    cleanPrompt,
+    ``,
+    `### 2. 项目上下文`,
+  ];
+
+  if (scan.techStack.length) {
+    lines.push(`- **技术栈**：${scan.techStack.join(" / ")}`);
+  }
+  if (scan.ruleFiles.length) {
+    lines.push(`- **项目规范文件**：请遵循 ${scan.ruleFiles.map((f) => `\`${f}\``).join("、")} 中的既有约定。`);
+  }
+  if (scan.gitChanged.length) {
+    lines.push(`- **当前未提交变更**：${scan.gitChanged.slice(0, 6).map((g) => `\`${g}\``).join("，")}`);
+  }
+  if (scan.matchedFiles.length) {
+    lines.push(`- **建议优先检查的相关文件**：`);
+    for (const f of scan.matchedFiles) {
+      lines.push(`  - \`${f}\``);
+    }
+  } else if (scan.tree.length) {
+    lines.push(`- **项目顶层结构参考**：${scan.tree.slice(0, 14).map((t) => `\`${t}\``).join("、")}`);
+  }
+
+  lines.push(
+    ``,
+    `### 3. 修改约束`,
+    `- 动工前先阅读上述关联文件，核实真实路径、函数签名与边界条件。`,
+    `- 仅做与任务直接相关的精准修改，不引入无关改动，保留现有注释与文档。`,
+    ``,
+    `### 4. 验证与交付`
+  );
+
+  if (scan.verifyCommands.length) {
+    lines.push(`- 改动完成后请执行验证命令：${scan.verifyCommands.map((c) => `\`${c}\``).join("、")}，确保全部通过。`);
+  } else {
+    lines.push(`- 改动完成后请运行项目对应的构建与测试检查，确认无报错。`);
+  }
+  lines.push(`- 汇报时仅陈述实际修改的文件路径及验证命令的真实输出。`);
+
+  return lines.join("\n");
+}
+
+function buildLlmSystemPrompt() {
+  return [
+    "你是一个资深软件架构师与提示词工程师。",
+    "你的唯一任务是：根据提供的工作区上下文（技术栈、目录结构、规则摘要、相关文件列表、可用测试命令）和用户的原始简短提示词，将其改写为一段结构清晰、精准、可直接发送给编程 AI Agent 执行的高质量提示词。",
+    "严格要求：",
+    "1. 只输出最终增强后的提示词正文，不要输出开场白、解释或多余的 Markdown 外层包裹。",
+    "2. 使用与用户原始提示词相同的语言（默认简体中文）。",
+    "3. 只引用上下文中真实出现过的文件路径和命令，严禁编造不存在的文件名或测试脚本。",
+    "4. 保持精炼、可落地，包含：明确目标、重点排查文件/上下文、边界约束、验收命令。",
+  ].join("\n");
+}
+
+function buildLlmUserPayload(rawPrompt, scan) {
+  const parts = [`## 用户原始提示词\n${rawPrompt.trim()}`];
+  if (scan.valid) {
+    parts.push(`## 项目名称\n${scan.projectName}`);
+    if (scan.techStack.length) parts.push(`## 技术栈\n${scan.techStack.join(", ")}`);
+    if (scan.verifyCommands.length) parts.push(`## 可用校验命令\n${scan.verifyCommands.join(", ")}`);
+    if (scan.matchedFiles.length) parts.push(`## 高相关候选文件\n${scan.matchedFiles.join("\n")}`);
+    if (scan.tree.length) parts.push(`## 工作区目录概览\n${scan.tree.slice(0, 40).join("\n")}`);
+    if (scan.rulesSnippet) parts.push(`## 项目规则摘录\n${scan.rulesSnippet}`);
+    if (scan.gitChanged.length) parts.push(`## Git 当前变更\n${scan.gitChanged.join("\n")}`);
+  } else {
+    parts.push("## 工作区状态\n未指定有效工作区目录，请基于通用软件工程最佳实践增强提示词。");
+  }
+  return parts.join("\n\n");
+}
+
+export async function enhanceWithLlm(rawPrompt, scan, settings) {
+  const apiKey = settings.apiKey;
+  if (!apiKey) {
+    throw new Error("未配置 API Key，请先在设置中填写 API Key 或切换为本地上下文模式。");
+  }
+  const sys = buildLlmSystemPrompt();
+  const userContent = buildLlmUserPayload(rawPrompt, scan);
+  const provider = settings.provider || "gemini";
+
+  if (provider === "gemini") {
+    const model = settings.model || "gemini-2.5-flash";
+    const base = (settings.apiBase || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+    const url = `${base}/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: sys }] },
+        contents: [{ role: "user", parts: [{ text: userContent }] }],
+        generationConfig: { temperature: 0.3 },
+      }),
+      signal: AbortSignal.timeout(25000),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      throw new Error(`Gemini API 请求失败 (${resp.status}): ${errText.slice(0, 200)}`);
+    }
+    const data = await resp.json();
+    const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("").trim();
+    if (!text) throw new Error("Gemini API 返回内容为空");
+    return text;
+  }
+
+  const base = (settings.apiBase || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const model = settings.model || "gpt-4o-mini";
+  const url = `${base}/chat/completions`;
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0.3,
+      messages: [
+        { role: "system", content: sys },
+        { role: "user", content: userContent },
+      ],
+    }),
+    signal: AbortSignal.timeout(25000),
+  });
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => "");
+    throw new Error(`OpenAI 兼容接口请求失败 (${resp.status}): ${errText.slice(0, 200)}`);
+  }
+  const data = await resp.json();
+  const text = data?.choices?.[0]?.message?.content?.trim();
+  if (!text) throw new Error("模型返回内容为空");
+  return text;
+}
+
+/* ------------------------------------------------------------------ *
+ * WorkBuddy CLI backend
+ *
+ * Spawned with stdio ['ignore','pipe','pipe'] so nothing can ever reach
+ * the MCP server's own stdout (JSON-RPC channel). The user prompt is fed
+ * through stdin, not argv, which keeps Chinese text intact on Windows and
+ * removes any command-injection surface.
+ * ------------------------------------------------------------------ */
+
+export class WorkBuddyError extends Error {
+  constructor(message, code = "workbuddy_error", detail = "") {
+    super(message);
+    this.name = "WorkBuddyError";
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+function isFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isDir(p) {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function stripExt(p) {
+  return p.replace(/\.(cmd|bat|exe|mjs|cjs|js)$/i, "");
+}
+
+function findDesktopRootFromCli(cliPath) {
+  // <root>/resources/app.asar.unpacked/cli/bin/codebuddy  ->  <root>
+  const root = path.resolve(path.dirname(cliPath), "..", "..", "..", "..");
+  return root;
+}
+
+function electronNodeHost(cliPath) {
+  const root = findDesktopRootFromCli(cliPath);
+  for (const name of ["WorkBuddy.exe", "CodeBuddy.exe"]) {
+    const exe = path.join(root, name);
+    if (isFile(exe)) return exe;
+  }
+  return "";
+}
+
+function isBundledDesktopCli(candidate) {
+  if (!candidate) return false;
+  const norm = path.normalize(String(candidate).trim());
+  if (/app\.asar\.unpacked[\\/]/i.test(norm)) return true;
+  const distDir = path.resolve(path.dirname(norm), "..", "dist");
+  return isFile(path.join(distDir, "codebuddy-lite-wb.mjs")) && !isFile(path.join(distDir, "codebuddy-headless.js"));
+}
+
+function enumerateCliCandidates(settings) {
+  const explicit = [];
+  const standalone = [];
+  const desktop = [];
+  const seen = new Set();
+
+  const pushTo = (bucket, p) => {
+    if (!p) return;
+    const norm = path.normalize(String(p).trim());
+    if (!norm) return;
+    const key = IS_WINDOWS ? norm.toLowerCase() : norm;
+    if (seen.has(key)) return;
+    seen.add(key);
+    bucket.push(norm);
+  };
+
+  const pushByKind = (p) => {
+    if (!p) return;
+    const norm = path.normalize(String(p).trim());
+    if (!norm) return;
+    pushTo(isBundledDesktopCli(norm) ? desktop : standalone, norm);
+  };
+
+  // 1) explicit configuration (always respected first)
+  pushTo(explicit, settings?.workbuddyCliPath);
+
+  // 2) env overrides: prefer standalone CLI over desktop-bundled lite-wb CLI
+  pushByKind(process.env.WORKBUDDY_CLI_PATH);
+  pushByKind(process.env.CODEBUDDY_CLI_PATH);
+
+  // 3) standalone npm / PATH installs (prefer ~/.npmrc prefix before inherited npm_config_prefix)
+  const npmPrefixes = [];
+  try {
+    const npmrc = fs.readFileSync(path.join(os.homedir(), ".npmrc"), "utf8");
+    const m = npmrc.match(/^\s*prefix\s*=\s*(.+)$/m);
+    if (m) npmPrefixes.push(m[1].trim().replace(/^["']|["']$/g, ""));
+  } catch {
+    /* no .npmrc */
+  }
+  if (process.env.npm_config_prefix) npmPrefixes.push(process.env.npm_config_prefix);
+  if (IS_WINDOWS && process.env.APPDATA) npmPrefixes.push(path.join(process.env.APPDATA, "npm"));
+
+  const searchDirs = [
+    ...npmPrefixes,
+    ...String(process.env.PATH || "").split(IS_WINDOWS ? ";" : ":"),
+    path.dirname(process.execPath),
+  ];
+  for (const dir of searchDirs) {
+    if (!dir) continue;
+    const binDir = IS_WINDOWS ? dir : path.join(dir, "bin");
+    for (const candidateDir of IS_WINDOWS ? [dir] : [dir, binDir]) {
+      for (const name of ["codebuddy", "cbc"]) {
+        pushByKind(path.join(candidateDir, `${name}.exe`));
+        pushByKind(path.join(candidateDir, `${name}.cmd`));
+        pushByKind(path.join(candidateDir, name));
+      }
+    }
+  }
+
+  // 4) desktop-style bundled installs: <drive>:\WorkBuddy\resources\app.asar.unpacked\cli\bin\codebuddy
+  const rel = path.join("resources", "app.asar.unpacked", "cli", "bin", "codebuddy");
+  const roots = [];
+  if (IS_WINDOWS) {
+    if (process.env.ProgramFiles) roots.push(path.join(process.env.ProgramFiles, "WorkBuddy"));
+    if (process.env["ProgramFiles(x86)"]) roots.push(path.join(process.env["ProgramFiles(x86)"], "WorkBuddy"));
+    if (process.env.LOCALAPPDATA) {
+      roots.push(path.join(process.env.LOCALAPPDATA, "Programs", "WorkBuddy"));
+      roots.push(path.join(process.env.LOCALAPPDATA, "WorkBuddy"));
+    }
+    for (let i = 67; i <= 90; i += 1) roots.push(`${String.fromCharCode(i)}:\\WorkBuddy`);
+    for (let i = 67; i <= 90; i += 1) roots.push(`${String.fromCharCode(i)}:\\CodeBuddy`);
+  } else {
+    roots.push("/Applications/WorkBuddy.app/Contents/Resources");
+    roots.push(path.join(os.homedir(), ".workbuddy", "current"));
+  }
+  for (const r of roots) pushTo(desktop, path.join(r, rel));
+
+  return [...explicit, ...standalone, ...desktop];
+}
+
+function resolveCliDescriptor(candidate) {
+  if (!isFile(candidate)) return null;
+  const lower = candidate.toLowerCase();
+
+  // Windows .cmd/.bat shims: unwrap npm's Node target directly when possible
+  // so we avoid cmd.exe quoting quirks; otherwise pass candidate unquoted so
+  // Node's spawn escapes it properly for cmd.exe.
+  if (lower.endsWith(".cmd") || lower.endsWith(".bat")) {
+    const shimDir = path.dirname(candidate);
+    const directEntry = path.join(shimDir, "node_modules", "@tencent-ai", "codebuddy-code", "bin", "codebuddy");
+    if (isFile(directEntry)) {
+      return {
+        cliPath: directEntry,
+        kind: "script",
+        command: process.execPath,
+        baseArgs: [directEntry],
+        baseDisplay: `node + ${path.basename(directEntry)}`,
+      };
+    }
+    return {
+      cliPath: candidate,
+      kind: "cmd",
+      command: process.env.ComSpec || "cmd.exe",
+      baseArgs: ["/d", "/c", candidate],
+      baseDisplay: `${stripExt(path.basename(candidate))} (cmd shim)`,
+    };
+  }
+
+  if (lower.endsWith(".exe")) {
+    return {
+      cliPath: candidate,
+      kind: "exe",
+      command: candidate,
+      baseArgs: [],
+      baseDisplay: path.basename(candidate),
+    };
+  }
+
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
+    const host = electronNodeHost(candidate) || process.execPath;
+    return {
+      cliPath: candidate,
+      kind: "script",
+      command: host,
+      baseArgs: [candidate],
+      baseDisplay: `${path.basename(host)} + ${path.basename(candidate)}`,
+    };
+  }
+
+  // Extensionless launcher: a Node script with a shebang. The desktop app
+  // launches exactly this file through its bundled Electron binary; doing the
+  // same keeps session/auth/plugin resolution identical to the host.
+  const host = electronNodeHost(candidate);
+  if (host) {
+    return {
+      cliPath: candidate,
+      kind: "desktop",
+      command: host,
+      baseArgs: [candidate],
+      baseDisplay: `${path.basename(host)} + codebuddy`,
+    };
+  }
+  return {
+    cliPath: candidate,
+    kind: "script",
+    command: process.execPath,
+    baseArgs: [candidate],
+    baseDisplay: `node + ${path.basename(candidate)}`,
+  };
+}
+
+/**
+ * Enumerate usable CLI launch descriptors on this machine, deduplicated by
+ * resolved cliPath and ordered from most preferred to least preferred.
+ */
+export function detectWorkBuddyCliCandidates(settings = {}) {
+  const descriptors = [];
+  const seen = new Set();
+  for (const candidate of enumerateCliCandidates(settings)) {
+    const descriptor = resolveCliDescriptor(candidate);
+    if (!descriptor) continue;
+    const key = IS_WINDOWS ? descriptor.cliPath.toLowerCase() : descriptor.cliPath;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    descriptors.push(descriptor);
+  }
+  return descriptors;
+}
+
+/**
+ * Resolve how to actually launch the CLI on this machine.
+ * Returns null when no usable entry point exists.
+ */
+export function detectWorkBuddyCli(settings = {}) {
+  return detectWorkBuddyCliCandidates(settings)[0] || null;
+}
+
+function killTree(child) {
+  if (!child || child.killed || child.exitCode !== null) return;
+  try {
+    if (IS_WINDOWS && child.pid) {
+      // `child.kill()` only reaps the launcher on Windows; the CLI itself is a
+      // grandchild when we go through WorkBuddy.exe.
+      execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
+      return;
+    }
+  } catch {
+    /* fall through to plain kill */
+  }
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    /* ignore */
+  }
+}
+
+/**
+ * Run the CLI once. Never writes to stdout, never inherits a TTY.
+ */
+function runWorkBuddyCli(descriptor, args, { stdin, cwd, timeoutMs, env }) {
+  return new Promise((resolve) => {
+    const started = Date.now();
+    let child;
+    try {
+      child = spawn(descriptor.command, [...descriptor.baseArgs, ...args], {
+        cwd,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+        env,
+      });
+    } catch (err) {
+      resolve({ ok: false, code: err.code || "spawn_failed", stdout: "", stderr: String(err.message || err), ms: 0 });
+      return;
+    }
+
+    const outChunks = [];
+    const errChunks = [];
+    let outBytes = 0;
+    let settled = false;
+    let timedOut = false;
+
+    const finish = (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const stdout = Buffer.concat(outChunks).toString("utf8");
+      const stderr = Buffer.concat(errChunks).toString("utf8");
+      resolve({ ok: code === 0, code, signal, timedOut, stdout, stderr, ms: Date.now() - started });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child);
+      // Give the process a moment to flush, then resolve regardless.
+      setTimeout(() => finish(-1, "timeout"), 1500);
+    }, timeoutMs);
+
+    child.stdout?.on("data", (buf) => {
+      if (outBytes > 512 * 1024) return; // runaway guard
+      outChunks.push(buf);
+      outBytes += buf.length;
+    });
+    child.stderr?.on("data", (buf) => {
+      if (errChunks.length < 400) errChunks.push(buf);
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok: false, code: err.code || "spawn_error", stdout: "", stderr: String(err.message || err), ms: Date.now() - started });
+    });
+    child.on("close", (code, signal) => finish(code, signal));
+
+    // An early exit (auth failure / bad flag) can reject the pending write.
+    child.stdin.on("error", () => {});
+    try {
+      if (stdin) child.stdin.write(stdin);
+      child.stdin.end();
+    } catch {
+      /* stdin already gone; the close handler will settle */
+    }
+  });
+}
+
+function workbuddyEnv(settings, descriptor) {
+  const env = { ...process.env };
+  // Keep the child's text output free of ANSI noise.
+  env.NO_COLOR = "1";
+  env.FORCE_COLOR = "0";
+  env.CLICOLOR = "0";
+
+  // When launching through WorkBuddy.exe / CodeBuddy.exe, Electron must run in
+  // plain Node mode; otherwise it opens the desktop GUI and exits immediately.
+  const isElectronHost =
+    descriptor?.kind === "desktop" || /workbuddy\.exe$|codebuddy\.exe$/i.test(descriptor?.command || "");
+  if (isElectronHost) {
+    env.ELECTRON_RUN_AS_NODE = "1";
+  } else {
+    delete env.ELECTRON_RUN_AS_NODE;
+  }
+
+  // Desktop bundles only ship dist/codebuddy-lite-wb.mjs (without codebuddy.js /
+  // codebuddy-headless.js); route explicitly when that is the case, and scrub
+  // any inherited lite-wb override when running the standalone CLI.
+  const isLiteOnly = descriptor?.cliPath ? isBundledDesktopCli(descriptor.cliPath) : false;
+  if (isLiteOnly) {
+    env.CODEBUDDY_FORCE_LITE_WB_BUNDLE = "1";
+  } else {
+    delete env.CODEBUDDY_FORCE_LITE_WB_BUNDLE;
+  }
+
+  const token = String(settings?.workbuddyAuthToken || "").trim();
+  if (token) {
+    env.CODEBUDDY_AUTH_TOKEN = token;
+    delete env.CODEBUDDY_API_KEY_DISABLED;
+  } else if (!env.CODEBUDDY_AUTH_TOKEN && !env.CODEBUDDY_API_KEY) {
+    // Leave untouched: the CLI may still pick up its own stored login.
+  }
+  return env;
+}
+
+function resolveTimeout(settings) {
+  const raw = Number(settings?.workbuddyTimeoutMs);
+  if (Number.isFinite(raw) && raw >= 5000 && raw <= 180000) return Math.round(raw);
+  return 45000;
+}
+
+/* ---------------------------- probing ---------------------------- */
+
+export function probeWorkBuddy(settings = {}, { force = false } = {}) {
+  const now = Date.now();
+  if (!force && workbuddyRuntime.probe && now - workbuddyRuntime.probeAt < PROBE_TTL_MS) {
+    return workbuddyRuntime.probe;
+  }
+
+  const descriptor = detectWorkBuddyCli(settings);
+  const base = {
+    found: Boolean(descriptor),
+    cliPath: descriptor?.cliPath || "",
+    launcher: descriptor?.baseDisplay || "",
+    kind: descriptor?.kind || "",
+    version: "",
+    authState: workbuddyRuntime.authState,
+    authMessage: workbuddyRuntime.authMessage,
+    probedAt: now,
+  };
+  workbuddyRuntime.probe = base;
+  workbuddyRuntime.probeAt = now;
+  return base;
+}
+
+export async function probeWorkBuddyVersion(settings = {}, { force = false } = {}) {
+  const cached = probeWorkBuddy(settings, { force });
+  if (!cached.found) return cached;
+  if (!force && cached.version) return cached;
+
+  const descriptor = detectWorkBuddyCli(settings);
+  const res = await runWorkBuddyCli(descriptor, ["--version"], {
+    cwd: os.homedir(),
+    timeoutMs: Math.min(resolveTimeout(settings), 20000),
+    env: workbuddyEnv(settings, descriptor),
+  });
+  const version = (res.stdout.match(/\d+\.\d+\.\d+[\w.\-+]*/) || [])[0] || "";
+  const updated = { ...cached, version, rawError: res.ok ? "" : res.stderr.slice(0, 300) };
+  workbuddyRuntime.probe = updated;
+  workbuddyRuntime.probeAt = Date.now();
+  return updated;
+}
+
+export function workbuddyRuntimeState() {
+  return {
+    authState: workbuddyRuntime.authState,
+    authMessage: workbuddyRuntime.authMessage,
+    lastError: workbuddyRuntime.lastError,
+  };
+}
+
+function rememberAuth(state, message) {
+  workbuddyRuntime.authState = state;
+  workbuddyRuntime.authMessage = message || "";
+  workbuddyRuntime.authAt = Date.now();
+  if (state === "auth_required") workbuddyRuntime.lastError = message || "";
+}
+
+function authIsKnownBad() {
+  return (
+    workbuddyRuntime.authState === "auth_required" &&
+    Date.now() - workbuddyRuntime.authAt < AUTH_TTL_MS
+  );
+}
+
+/** Auto mode consults this so a known-missing login does not cost 8s per click. */
+export function shouldSkipWorkBuddy() {
+  return authIsKnownBad();
+}
+
+export function getCachedWorkBuddyModels() {
+  return Array.isArray(workbuddyRuntime.models) ? workbuddyRuntime.models : [];
+}
+
+function findModelsArrayInConfig(obj, depth = 0) {
+  if (!obj || typeof obj !== "object" || depth > 5) return null;
+  if (
+    Array.isArray(obj.models) &&
+    obj.models.some((item) => item && typeof item === "object" && (item.id || item.modelId))
+  ) {
+    return obj.models;
+  }
+  for (const val of Object.values(obj)) {
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      const hit = findModelsArrayInConfig(val, depth + 1);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function readWorkBuddyModelMetaMap() {
+  const metaMap = new Map();
+  const configDirs = [];
+  const addDir = (p) => {
+    if (!p) return;
+    const norm = path.resolve(String(p).trim());
+    if (!isDir(norm)) return;
+    if (!configDirs.some((d) => (IS_WINDOWS ? d.toLowerCase() === norm.toLowerCase() : d === norm))) {
+      configDirs.push(norm);
+    }
+  };
+  addDir(process.env.CODEBUDDY_CONFIG_DIR);
+  addDir(process.env.WORKBUDDY_CONFIG_DIR);
+  addDir(path.join(os.homedir(), ".codebuddy"));
+  addDir(path.join(os.homedir(), ".workbuddy"));
+
+  let latestFile = "";
+  let latestMtime = 0;
+  for (const dir of configDirs) {
+    const cacheDir = path.join(dir, "cache");
+    if (!isDir(cacheDir)) continue;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(cacheDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (!/^acc-product-config-v3-.*\.json$/i.test(entry.name)) continue;
+      const full = path.join(cacheDir, entry.name);
+      try {
+        const stat = fs.statSync(full);
+        if (stat.size <= 2 * 1024 * 1024 && stat.mtimeMs > latestMtime) {
+          latestMtime = stat.mtimeMs;
+          latestFile = full;
+        }
+      } catch {
+        /* ignore unreadable cache file */
+      }
+    }
+  }
+
+  if (!latestFile) return metaMap;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(latestFile, "utf8"));
+    const list = findModelsArrayInConfig(parsed);
+    if (!Array.isArray(list)) return metaMap;
+    for (const m of list) {
+      if (!m || typeof m !== "object") continue;
+      const id = String(m.id ?? m.modelId ?? "").trim();
+      if (!id) continue;
+      const rawCredit = m.credits ?? m.credit;
+      metaMap.set(id, {
+        id,
+        name: String(m.name ?? m.displayName ?? m.title ?? "").trim(),
+        credit: rawCredit != null ? String(rawCredit).trim() : "",
+        isDefault: Boolean(m.default ?? m.isDefault),
+      });
+    }
+  } catch {
+    /* ignore malformed cache */
+  }
+  return metaMap;
+}
+
+function parseModelsFromHelp(stdout) {
+  const match = String(stdout || "").match(/--model\s+<[^>]+>[\s\S]*?Currently supported:\s*\(([^)]+)\)/i);
+  if (!match) return [];
+  const seen = new Set();
+  const ids = [];
+  for (const part of match[1].split(",")) {
+    const id = part.trim();
+    if (!id || !/^[a-zA-Z0-9._:/-]+$/.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * Query supported WorkBuddy CLI model IDs via `--help` and enrich with local
+ * product-config cache metadata (display name, credit multiplier, default flag).
+ */
+export async function probeWorkBuddyModels(settings = {}, { force = false } = {}) {
+  const now = Date.now();
+  if (!force && Array.isArray(workbuddyRuntime.models) && now - workbuddyRuntime.modelsAt < MODELS_TTL_MS) {
+    return workbuddyRuntime.models;
+  }
+
+  const descriptor = detectWorkBuddyCli(settings);
+  if (!descriptor) return [];
+
+  const res = await runWorkBuddyCli(descriptor, ["--help"], {
+    cwd: os.homedir(),
+    timeoutMs: Math.min(resolveTimeout(settings), 20000),
+    env: workbuddyEnv(settings, descriptor),
+  });
+
+  const ids = parseModelsFromHelp(res.stdout);
+  if (!ids.length) {
+    if (!res.ok) {
+      console.error(`[prompt-enhancer] failed to query CLI models (exit ${res.code}): ${res.stderr.slice(0, 200)}`);
+    }
+    return [];
+  }
+
+  const metaMap = readWorkBuddyModelMetaMap();
+  const models = ids.map((id) => {
+    const meta = metaMap.get(id);
+    return {
+      id,
+      name: meta?.name || "",
+      credit: meta?.credit || "",
+      isDefault: Boolean(meta?.isDefault),
+    };
+  });
+
+  models.sort((a, b) => (a.isDefault === b.isDefault ? 0 : a.isDefault ? -1 : 1));
+  workbuddyRuntime.models = models;
+  workbuddyRuntime.modelsAt = Date.now();
+  return models;
+}
+
+export function resetWorkBuddyAuthCache() {
+  workbuddyRuntime.authState = "unknown";
+  workbuddyRuntime.authMessage = "";
+  workbuddyRuntime.authAt = 0;
+  workbuddyRuntime.probe = null;
+  workbuddyRuntime.probeAt = 0;
+  workbuddyRuntime.models = null;
+  workbuddyRuntime.modelsAt = 0;
+}
+
+/* ------------------------ intent classification ------------------------ */
+
+export function classifyIntent(rawPrompt) {
+  const text = String(rawPrompt || "").trim();
+  const lower = text.toLowerCase();
+
+  const refactorHits = /(重构|重写|拆分|抽出|抽象|迁移|整理代码|优化结构|解耦|refactor|restructure|clean\s*up)/;
+  const buildHits = /(实现|新增|添加|开发|编写|写完|修复|修掉|改掉|修正|改造|接入|对接|支持|升级|实现一下|加个|加一个|fix|implement|add|build|integrate|migrate|support)/;
+  const questionHits = /(为什么|为啥|怎么|如何|怎样|哪里|哪个|是什么|是否|能否|可以吗|有没有|报错|异常|排查|定位|分析|解释|原因|why|how|what|where|which|explain|debug|troubleshoot|error|exception|traceback|fails?)/;
+
+  const asksQuestion = /[?？]\s*$/.test(text) || questionHits.test(lower);
+  const wantsChange = buildHits.test(lower);
+  const wantsRefactor = refactorHits.test(lower);
+
+  if (wantsRefactor) return "refactor";
+  if (wantsChange && !asksQuestion) return "build";
+  if (asksQuestion && !wantsChange) return "question";
+  if (asksQuestion && wantsChange) {
+    // "为什么会报错，帮我修一下" -> the deliverable is a fix.
+    return /(修|改|fix|patch)/.test(lower) ? "build" : "question";
+  }
+  return "general";
+}
+
+const INTENT_LABEL = {
+  question: "问答 / 问题排查（用户要的是解释与结论，不是改代码）",
+  build: "代码开发 / 缺陷修复（用户要的是一份可执行的改动方案）",
+  refactor: "重构（用户要的是范围受控的结构调整）",
+  general: "通用需求",
+};
+
+const INTENT_RULES = {
+  question: [
+    "这是一条「问答 / 排查」类输入。绝对不要把它写成改代码的任务书。",
+    "改写目标：让被提问的 AI 先定位事实、再给结论。",
+    "必须包含：想确认的具体事实或现象、需要优先查看的项目文件（只引用上下文中真实出现的路径）、判断依据、以及回答应给出的结论形式（根因 / 结论 + 支撑证据）。",
+    "允许要求它「先读文件再回答」，但不要要求它修改任何代码。",
+  ],
+  build: [
+    "这是一条「代码开发 / 修复」类输入。",
+    "必须包含：明确的目标行为、需要改动或优先排查的具体文件（路径必须真实存在于上下文中）、不可破坏的既有行为、边界约束、以及可执行的验收命令。",
+    "要求先阅读相关源码与类型定义，禁止凭猜测发明不存在的符号或文件。",
+  ],
+  refactor: [
+    "这是一条「重构」类输入。",
+    "必须包含：重构范围边界（哪些文件/模块在内、哪些明确不动）、必须保持不变的外部行为、分步执行顺序、以及每一步之后的验证方式。",
+    "禁止顺手改无关代码，禁止改变公开 API 的语义。",
+  ],
+  general: [
+    "这是一条通用需求。按「目标 → 上下文 → 约束 → 验收」四段式改写。",
+    "只引用上下文中真实存在的文件与命令。",
+  ],
+};
+
+/* ------------------------ prompt assembly ------------------------ */
+
+function buildWorkBuddyInstructions(rawPrompt, scan, intent) {
+  const parts = [];
+
+  parts.push(
+    [
+      "你是资深软件架构师与提示词工程师。你的唯一任务是把用户那句简短的中文需求，改写为一段可直接发送给编程 AI Agent 执行的高质量提示词。",
+      "",
+      "硬性规则：",
+      "1. 只输出改写后的提示词正文。不要开场白、不要解释你在做什么、不要用 ``` 包裹整段。",
+      "2. 使用与用户原始输入相同的语言（默认简体中文）。",
+      "3. 只能引用下面上下文里真实出现过的文件路径、目录、命令；严禁编造不存在的文件名、函数名或 npm script。",
+      "4. 保持精炼可执行，不要写空话套话，不要超过 400 字。",
+      "5. 不要把用户的意图升级或降级：问答就是问答，改代码就是改代码。",
+    ].join("\n")
+  );
+
+  parts.push(`## 用户原始输入\n${String(rawPrompt || "").trim()}`);
+  parts.push(`## 判定意图\n${INTENT_LABEL[intent]}`);
+  parts.push(`## 本次改写的硬性要求\n${INTENT_RULES[intent].map((l) => `- ${l}`).join("\n")}`);
+
+  if (scan?.valid) {
+    parts.push(`## 项目名称\n${scan.projectName}`);
+    parts.push(`## 项目路径\n${scan.workspacePath}`);
+    if (scan.techStack?.length) parts.push(`## 技术栈\n${scan.techStack.join(" / ")}`);
+    if (scan.ruleFiles?.length) parts.push(`## 项目规范文件\n${scan.ruleFiles.join(", ")}`);
+    if (scan.rulesSnippet) {
+      parts.push(`## 项目规范摘录（来自 ${scan.ruleFiles[0] || "规则文件"}）\n${scan.rulesSnippet}`);
+    }
+    if (scan.matchedFiles?.length) parts.push(`## 高相关候选文件\n${scan.matchedFiles.join("\n")}`);
+    else if (scan.tree?.length) parts.push(`## 工作区顶层结构\n${scan.tree.slice(0, 24).join("\n")}`);
+    if (scan.gitChanged?.length) parts.push(`## Git 当前未提交变更\n${scan.gitChanged.join("\n")}`);
+    if (scan.verifyCommands?.length) parts.push(`## 可用校验命令\n${scan.verifyCommands.join(", ")}`);
+  } else {
+    parts.push(
+      "## 工作区状态\n未检测到有效工作区目录。不要编造任何具体文件路径，改写时只保留通用工程约束，并明确要求执行方先自行确认项目结构。"
+    );
+  }
+
+  parts.push("## 输出\n直接给出改写后的提示词正文（Markdown 结构可用，但不要整体包在代码块里）。");
+  return parts.join("\n\n");
+}
+
+function cleanEnhancedText(text) {
+  let out = String(text || "").trim();
+  if (!out) return "";
+  // Strip a single wrapping code fence produced by chatty models.
+  const fenced = out.match(/^```[a-zA-Z]*\s*\n([\s\S]*?)\n```$/);
+  if (fenced) out = fenced[1].trim();
+  // Drop a leading meta line such as "以下是为您改写的提示词：" / "Here is the prompt:".
+  out = out.replace(/^(?:以下|下面|这是)[^\n]{0,24}(?:提示词|prompt)[^\n]{0,8}[:：]\s*\n+/i, "");
+  out = out.replace(/^(?:here(?:'s| is)[^\n]{0,40}(?:prompt)[^\n]{0,8}[:：])\s*\n+/i, "");
+  return out.trim();
+}
+
+function extractFromPayloadObject(data) {
+  if (!data || typeof data !== "object") return "";
+  const candidate =
+    (typeof data.result === "string" && data.result) ||
+    (typeof data.text === "string" && data.text) ||
+    (typeof data.content === "string" && data.content) ||
+    (typeof data.message === "string" && data.message) ||
+    (Array.isArray(data.content) ? data.content.map((c) => c?.text || "").join("") : "") ||
+    (Array.isArray(data.message?.content)
+      ? data.message.content.map((c) => c?.text || "").join("")
+      : "");
+  if (candidate) return String(candidate).trim();
+  if (data.is_error || data.type === "error") {
+    throw new WorkBuddyError(String(data.result || data.error || "CLI 返回错误"), "workbuddy_error");
+  }
+  return "";
+}
+
+function extractCliText(stdout, exitCode = 0) {
+  const raw = String(stdout || "").trim();
+  if (!raw) return "";
+
+  const tryParse = (text) => {
+    const data = JSON.parse(text);
+    if (Array.isArray(data)) {
+      for (let i = data.length - 1; i >= 0; i -= 1) {
+        const item = data[i];
+        if (item?.type === "result") {
+          const out = extractFromPayloadObject(item);
+          if (out) return out;
+        }
+      }
+      for (let i = data.length - 1; i >= 0; i -= 1) {
+        const item = data[i];
+        if (item?.role === "assistant") {
+          const out = extractFromPayloadObject(item);
+          if (out) return out;
+        }
+      }
+      return "";
+    }
+    return extractFromPayloadObject(data);
+  };
+
+  try {
+    return tryParse(raw);
+  } catch (err) {
+    if (err instanceof WorkBuddyError) throw err;
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const lastLine = lines[lines.length - 1];
+    if (lastLine && lastLine.startsWith("{")) {
+      try {
+        return tryParse(lastLine);
+      } catch (err2) {
+        if (err2 instanceof WorkBuddyError) throw err2;
+      }
+    }
+    if (exitCode !== 0 || /\[AccountService\]|\[NetProxy\]/.test(raw)) {
+      throw new WorkBuddyError(
+        `WorkBuddy CLI 未返回有效 JSON 结果（退出码 ${exitCode ?? "unknown"}）。`,
+        "workbuddy_error",
+        raw.slice(0, 400)
+      );
+    }
+    // Not JSON on a clean exit: assume plain text output (`--output-format text` fallback).
+    return raw;
+  }
+}
+
+function isAuthFailure(text) {
+  return /Authentication required|Please use \/login|401\s*Authentication|not logged in|未登录|登录已过期/i.test(
+    text || ""
+  );
+}
+
+async function runEnhanceWithDescriptor(descriptor, instructions, intent, cwd, settings) {
+  const args = [
+    "-p",
+    "--output-format",
+    "json",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    // The CLI writes transcripts to ~/.codebuddy/projects/<cwd-slug>/ and does
+    // not create that directory itself; for a fresh workspace it dies with
+    // ENOENT *after* printing nothing useful. This run is stateless anyway.
+    "--no-session-persistence",
+  ];
+  const model = String(settings.workbuddyModel || "").trim();
+  if (model) args.push("--model", model);
+
+  const res = await runWorkBuddyCli(descriptor, args, {
+    stdin: instructions,
+    cwd,
+    timeoutMs: resolveTimeout(settings),
+    env: workbuddyEnv(settings, descriptor),
+  });
+
+  const stderr = res.stderr || "";
+  const combined = `${res.stdout || ""}\n${stderr}`;
+
+  if (res.timedOut) {
+    throw new WorkBuddyError(
+      `WorkBuddy CLI 超过 ${resolveTimeout(settings) / 1000}s 未返回，已终止。可在设置中调大超时或切换为本地模式。`,
+      "timeout",
+      stderr.slice(0, 400)
+    );
+  }
+
+  if (isAuthFailure(combined)) {
+    const hint = String(settings.workbuddyAuthToken || "").trim()
+      ? "已配置的 WorkBuddy 令牌无效或已过期。"
+      : "本机 WorkBuddy CLI 尚未登录。";
+    throw new WorkBuddyError(
+      `${hint}请在终端运行 codebuddy（或 cbc）后输入 /login 完成登录，或在插件设置中填入 CODEBUDDY_AUTH_TOKEN。`,
+      "auth_required",
+      combined.slice(0, 400)
+    );
+  }
+
+  let text = "";
+  try {
+    text = extractCliText(res.stdout, res.code);
+  } catch (err) {
+    throw new WorkBuddyError(err.message, err.code || "workbuddy_error", combined.slice(0, 400));
+  }
+
+  text = cleanEnhancedText(text);
+
+  if (!text) {
+    throw new WorkBuddyError(
+      `WorkBuddy CLI 未返回可用文本（退出码 ${res.code ?? "unknown"}）。`,
+      "empty_result",
+      combined.slice(0, 400)
+    );
+  }
+
+  return { prompt: text, intent, cliPath: descriptor.cliPath, ms: res.ms };
+}
+
+/**
+ * Rewrite a prompt through the local WorkBuddy CLI, using the scanned
+ * workspace as grounding context.
+ */
+export async function enhanceWithWorkBuddy(rawPrompt, scan, settings = {}) {
+  const candidates = detectWorkBuddyCliCandidates(settings);
+  if (!candidates.length) {
+    throw new WorkBuddyError(
+      "未找到 WorkBuddy CLI。请在设置中填写 CLI 路径，或安装 WorkBuddy 桌面端 / npm 全局包 codebuddy。",
+      "cli_not_found"
+    );
+  }
+
+  const intent = classifyIntent(rawPrompt);
+  const instructions = buildWorkBuddyInstructions(rawPrompt, scan, intent);
+  const cwd = scan?.valid && isDir(scan.workspacePath) ? scan.workspacePath : os.homedir();
+  const hasExplicitPath = Boolean(String(settings.workbuddyCliPath || "").trim());
+  const attemptList = hasExplicitPath ? [candidates[0]] : candidates.slice(0, 3);
+
+  for (let i = 0; i < attemptList.length; i += 1) {
+    const descriptor = attemptList[i];
+    try {
+      const result = await runEnhanceWithDescriptor(descriptor, instructions, intent, cwd, settings);
+      rememberAuth("ok", "");
+      workbuddyRuntime.lastError = "";
+      return result;
+    } catch (err) {
+      const hasNext = i < attemptList.length - 1;
+      if (err instanceof WorkBuddyError && err.code === "auth_required" && hasNext) {
+        console.error(
+          `[prompt-enhancer] WorkBuddy CLI candidate requires login (${descriptor.cliPath}), trying next candidate`
+        );
+        continue;
+      }
+      if (err instanceof WorkBuddyError && err.code === "auth_required") {
+        const hint = String(settings.workbuddyAuthToken || "").trim()
+          ? "已配置的 WorkBuddy 令牌无效或已过期。"
+          : "本机 WorkBuddy CLI 尚未登录。";
+        rememberAuth("auth_required", hint);
+      } else {
+        rememberAuth("error", err?.code === "timeout" ? "CLI 调用超时" : err?.message || "CLI 调用失败");
+      }
+      throw err;
+    }
+  }
+}
+
+/* ------------------------ workspace hints ------------------------ */
+
+export function suggestWorkspaces(settings = {}) {
+  const out = [];
+  const add = (p) => {
+    const resolved = p ? path.resolve(String(p)) : "";
+    if (resolved && isDir(resolved) && !out.some((x) => x.toLowerCase() === resolved.toLowerCase())) {
+      out.push(resolved);
+    }
+  };
+
+  for (const item of String(settings.recentWorkspaces || "").split(/\r?\n/)) add(item.trim());
+
+  const home = os.homedir();
+  const quickRoots = IS_WINDOWS
+    ? [process.env.USERPROFILE, path.join(home, "Desktop"), path.join(home, "Documents"), path.join(home, "source")]
+    : [home, path.join(home, "Desktop"), path.join(home, "Documents"), path.join(home, "code")];
+
+  for (const root of quickRoots) {
+    if (!root || !isDir(root) || out.length >= 8) continue;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || out.length >= 8) continue;
+      if (entry.name.startsWith(".") || IGNORE_DIRS.has(entry.name)) continue;
+      const full = path.join(root, entry.name);
+      if (isProjectRoot(full)) add(full);
+    }
+  }
+  return out.slice(0, 6);
+}
+
+export function rememberWorkspace(dataDir, workspacePath) {
+  const normalized = normalizeWorkspaceCandidate(workspacePath);
+  if (!normalized) return;
+  const settings = loadSettings(dataDir);
+  const existing = String(settings.recentWorkspaces || "")
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const samePath = (a, b) => (IS_WINDOWS ? a.toLowerCase() === b.toLowerCase() : a === b);
+  if (existing.length > 0 && samePath(existing[0], normalized)) return;
+  const list = existing.filter((p) => !samePath(p, normalized));
+  list.unshift(normalized);
+  saveSettings(dataDir, { recentWorkspaces: list.slice(0, 8).join("\n") });
+}

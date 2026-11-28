@@ -1,0 +1,30 @@
+node_modules/
+.data/
+.test-data/
+.tmp-check/
+dist/
+*.log
+
+# Private agent memories & local IDE/editor configs
+.workbuddy/
+.codebuddy/
+.claude/
+.cursor/
+.gemini/
+
+# Internal handoff notes
+HANDOFF.md
+
+# Environment & runtime secrets/state
+.env
+.env.*
+settings.json
+daemon.json
+daemon.port
+autostart.json
+
+# OS / temporary files
+.DS_Store
+Thumbs.db
+*.bak
+*.tmp

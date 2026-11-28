@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>提示词增强</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--color-background-primary, #18181b);
+      color: var(--color-text-primary, #f4f4f5);
+      font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .container {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      padding: 12px;
+      gap: 10px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .mode-badge {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--color-background-secondary, #27272a);
+      color: var(--color-text-secondary, #a1a1aa);
+      border: 1px solid var(--color-border-primary, #3f3f46);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .workspace-box {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px;
+      border-radius: 8px;
+      background: var(--color-background-secondary, #27272a);
+      border: 1px solid var(--color-border-primary, #3f3f46);
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    input[type="text"], input[type="password"], select, textarea {
+      width: 100%;
+      background: var(--color-background-primary, #18181b);
+      color: var(--color-text-primary, #f4f4f5);
+      border: 1px solid var(--color-border-primary, #3f3f46);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--color-ring-primary, #6366f1);
+    }
+    .badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .chip {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--color-background-tertiary, #3f3f46);
+      color: var(--color-text-secondary, #d4d4d8);
+    }
+    .settings-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--color-background-secondary, #27272a);
+      border: 1px solid var(--color-border-primary, #3f3f46);
+    }
+    .settings-panel[hidden] { display: none; }
+    .wb-status {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--color-text-secondary, #a1a1aa);
+      flex-wrap: wrap;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #71717a;
+      flex: none;
+    }
+    .dot.ok { background: #10b981; }
+    .dot.warn { background: #f59e0b; }
+    .dot.bad { background: #ef4444; }
+    .suggest {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .suggest[hidden] { display: none; }
+    .suggest-chip {
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--color-text-secondary, #a1a1aa);
+      border: 1px dashed var(--color-border-primary, #3f3f46);
+      cursor: pointer;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .suggest-chip:hover {
+      color: var(--color-text-primary, #f4f4f5);
+      border-color: var(--color-ring-primary, #6366f1);
+    }
+    .field-label {
+      font-size: 11px;
+      color: var(--color-text-secondary, #a1a1aa);
+      margin-bottom: 2px;
+      display: block;
+    }
+    .editor-wrap {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 160px;
+      gap: 6px;
+    }
+    textarea {
+      flex: 1;
+      resize: none;
+      padding: 10px;
+      font-size: 13px;
+      line-height: 1.5;
+      border-radius: 8px;
+    }
+    .state-hint {
+      font-size: 11px;
+      color: var(--color-text-secondary, #a1a1aa);
+      min-height: 16px;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--color-border-primary, #3f3f46);
+      background: var(--color-background-secondary, #27272a);
+      color: var(--color-text-primary, #f4f4f5);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) {
+      filter: brightness(1.08);
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .btn.primary {
+      background: #4f46e5;
+      border-color: #6366f1;
+      color: #ffffff;
+    }
+    .btn.primary.revert {
+      background: #b45309;
+      border-color: #d97706;
+    }
+    .btn.send {
+      background: #059669;
+      border-color: #10b981;
+      color: #ffffff;
+    }
+    .btn.ghost {
+      padding: 4px 8px;
+      font-size: 11px;
+    }
+    .matched-box {
+      padding: 7px 8px;
+      border-radius: 6px;
+      background: var(--color-background-secondary, #27272a);
+      border: 1px solid var(--color-border-primary, #3f3f46);
+    }
+    .matched-box[hidden] { display: none; }
+    .matched-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 4px;
+    }
+    .file-pill {
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--color-background-primary, #18181b);
+      border: 1px solid var(--color-border-primary, #3f3f46);
+      color: var(--color-text-secondary, #d4d4d8);
+    }
+    .toast {
+      position: fixed;
+      bottom: 12px;
+      right: 12px;
+      padding: 7px 12px;
+      border-radius: 6px;
+      background: #18181b;
+      color: #fafafa;
+      border: 1px solid #3f3f46;
+      font-size: 12px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s ease;
+    }
+    .toast.show { opacity: 0.96; }
+    .toast.error {
+      background: #7f1d1d;
+      border-color: #ef4444;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="title-wrap">
+        <span class="title">✨ 提示词增强</span>
+        <span id="mode-badge" class="mode-badge">本地项目上下文增强</span>
+      </div>
+      <button id="settings-toggle" class="btn ghost" type="button">⚙ 设置</button>
+    </div>
+
+    <div class="workspace-box">
+      <div class="row">
+        <input id="workspace-input" type="text" placeholder="工作区路径（自动检测，也可手动填入）" />
+        <button id="refresh-btn" class="btn ghost" type="button">刷新</button>
+      </div>
+      <div id="workspace-badges" class="badges"></div>
+      <div id="suggest-box" class="suggest" hidden></div>
+    </div>
+
+    <div id="settings-panel" class="settings-panel" hidden>
+      <div class="row">
+        <div style="flex:1">
+          <label class="field-label" for="mode-select">增强模式</label>
+          <select id="mode-select">
+            <option value="auto">自动（优先 WorkBuddy，其次 AI，最后本地）</option>
+            <option value="workbuddy">强制使用 WorkBuddy CLI（消耗 WorkBuddy 额度）</option>
+            <option value="local">仅本地项目上下文（零额度）</option>
+            <option value="llm">强制使用 Gemini / OpenAI 兼容接口</option>
+          </select>
+        </div>
+        <div style="flex:1">
+          <label class="field-label" for="provider-select">模型接口</label>
+          <select id="provider-select">
+            <option value="gemini">Gemini API</option>
+            <option value="openai">OpenAI 兼容接口</option>
+          </select>
+        </div>
+      </div>
+
+      <div style="border-top:1px solid var(--color-border-primary,#3f3f46);padding-top:7px;display:flex;flex-direction:column;gap:6px">
+        <div class="row" style="justify-content:space-between">
+          <span class="field-label" style="margin:0">WorkBuddy CLI</span>
+          <button id="wb-probe-btn" class="btn ghost" type="button">检测</button>
+        </div>
+        <div id="wb-status" class="wb-status">
+          <span id="wb-dot" class="dot"></span>
+          <span id="wb-status-text">尚未探测</span>
+        </div>
+        <input id="wb-cli-input" type="text" placeholder="CLI 路径（留空自动探测）" />
+        <div class="row">
+          <select id="wb-model-select" style="flex:1">
+            <option value="">跟随 CLI 默认</option>
+            <option value="__custom__">自定义模型 ID...</option>
+          </select>
+          <button id="wb-models-refresh-btn" class="btn ghost" type="button" title="从本机 CLI 刷新可用模型列表">刷新模型</button>
+        </div>
+        <input id="wb-model-input" type="text" placeholder="输入自定义模型 ID（如 deepseek-v4.1-flash）" hidden />
+        <div class="row">
+          <input id="wb-timeout-input" type="text" placeholder="超时 ms（默认 45000）" style="max-width:160px" />
+          <input id="wb-token-input" type="password" placeholder="CODEBUDDY_AUTH_TOKEN（可选，CLI 未登录时填）" style="flex:1" />
+        </div>
+      </div>
+      <div class="row">
+        <div style="flex:1">
+          <label class="field-label" for="model-input">模型名（可选）</label>
+          <input id="model-input" type="text" placeholder="默认 gemini-2.5-flash / gpt-4o-mini" />
+        </div>
+        <div style="flex:1">
+          <label class="field-label" for="api-base-input">API Base（可选）</label>
+          <input id="api-base-input" type="text" placeholder="留空走默认官方端点" />
+        </div>
+      </div>
+      <div>
+        <label class="field-label" for="api-key-input">API Key（仅存本机插件数据目录）</label>
+        <input id="api-key-input" type="password" placeholder="可选：填写 Gemini 或 OpenAI 兼容 Key" />
+      </div>
+      <div class="row" style="justify-content:flex-end">
+        <button id="save-settings-btn" class="btn primary" type="button">保存设置</button>
+      </div>
+    </div>
+
+    <div class="editor-wrap">
+      <textarea id="prompt-textarea" placeholder="在此输入你的简短需求（支持 Ctrl+Enter 快速切换增强/还原）..."></textarea>
+      <div id="state-hint" class="state-hint">输入简短需求后点击「增强提示词」</div>
+    </div>
+
+    <div class="actions">
+      <button id="toggle-btn" class="btn primary" type="button" disabled>✨ 增强提示词</button>
+      <button id="regen-btn" class="btn" type="button" hidden>↻ 重新生成</button>
+      <button id="send-btn" class="btn send" type="button" disabled>📤 发送到对话</button>
+      <button id="context-btn" class="btn" type="button" disabled>📎 设为下条上下文</button>
+      <button id="copy-btn" class="btn ghost" type="button" disabled>📋 复制</button>
+      <button id="clear-btn" class="btn ghost" type="button" disabled>清空</button>
+    </div>
+
+    <div id="matched-box" class="matched-box" hidden>
+      <span class="field-label">本次关联的项目文件</span>
+      <div id="matched-list" class="matched-list"></div>
+    </div>
+  </div>
+  <div id="toast" class="toast"></div>
+  <script>/* __INLINE_BUNDLE__ */</script>
+</body>
+</html>

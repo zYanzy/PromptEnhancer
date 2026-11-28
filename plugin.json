@@ -1,0 +1,11 @@
+{
+  "name": "prompt-enhancer",
+  "displayName": "Prompt Enhancer",
+  "version": "1.0.0",
+  "description": "Side-pane MCP App to enhance prompts with current workspace context, toggle between original and enhanced prompts when unedited, and send directly to chat.",
+  "suggestedPrompts": [
+    "打开提示词增强侧边栏面板",
+    "打开提示词增强面板帮我润色下一个开发需求",
+    "用右侧栏的提示词增强工具梳理当前项目上下文"
+  ]
+}

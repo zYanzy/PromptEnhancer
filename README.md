@@ -1,0 +1,132 @@
+# Prompt Enhancer (MCP App)
+
+An Antigravity side-pane (`aux_pane`) MCP App for project-aware prompt enhancement:
+
+- Click **增强提示词** to enrich your draft using the current workspace's tech stack, `AGENTS.md`/`GEMINI.md` rules, matched files, and verification commands (plus optional LLM rewriting if you configure an API key in panel settings).
+- If you haven't edited the enhanced prompt, click the button again (**还原原提示词**) to switch back to your original draft.
+- Click **发送到对话** (`app.sendMessage`) or **设为下条上下文** (`app.updateModelContext`) to send it straight into Antigravity.
+
+There are two front-ends on top of the same backend:
+
+| 入口 | 形态 | 适用 |
+| --- | --- | --- |
+| 侧边栏面板 | MCP App (`aux_pane`) | 想要完整上下文预览、发消息、改设置 |
+| 输入框内联按钮 | CDP 注入的 `✦ 增强` chip | 边写边增强，不切换面板 |
+
+## Quick Start
+
+1. 克隆仓库并安装依赖、构建单文件 UI 与注入产物（生成 `dist/app.html` 与 `dist/inject.js`）：
+
+```bash
+git clone https://github.com/zYanzy/PromptEnhancer.git
+cd PromptEnhancer
+npm install
+npm run build
+```
+
+2. 在 Antigravity 全局配置 `~/.gemini/config/plugins.json` 中挂载插件目录：
+
+```json
+{
+  "entries": [
+    {
+      "path": "<parent-dir-containing-PromptEnhancer>",
+      "include_only": ["PromptEnhancer"]
+    }
+  ]
+}
+```
+
+## 在原生输入框里使用（CDP 注入）
+
+Antigravity 的输入框不开放插件 API，无法直接注册按钮。因此采用「远程调试注入」：
+守护进程连上渲染进程的 CDP，用 `Runtime.evaluate` 把一段普通 JS 塞进页面，自己在输入框
+工具栏里长出一个按钮。等效于用户脚本，但不需要改安装包、不依赖浏览器插件。
+
+```
+Antigravity (--remote-debugging-port=0)      daemon.mjs                    Antigravity 渲染页面
+   DevToolsActivePort  ──► 发现端口 ──►  /json/list  ──►  WS + Runtime.evaluate  ──►  ✦ 增强 chip
+                                              │                                        │
+                                              └────────  POST /enhance  ◄──────────────┘
+                                                      （127.0.0.1 + token）
+```
+
+- 按钮挂在原生 footer 的第一个工具组里（`.agy-composer-footer`），找不到就退化为贴合卡片的浮层。
+- 点击后读取输入框原文 → 调本地 sidecar → 回写增强结果；按钮变成 **↩ 还原**，再点一次还原。
+  期间手动改过文字，按钮自动回到 **✦ 增强**（避免覆盖你的编辑）。
+- 文本框是 Lexical 编辑器：清空走 `editor.update(root.clear())`，写入走合成 `paste`
+  事件（多行、列表都能保留），失败再退回 `execCommand('insertText')`。
+- 渲染进程重载或脚本丢失时，守护进程每 2.5s 心跳一次并自动补注入。
+
+![注入后的输入框工具栏](docs/preview-composer.png)
+
+### 启动
+
+**正常情况下不用手动启动**：Antigravity 只要用到这个插件就会拉起 MCP server（`server.mjs`），
+入口里已经挂了自动启动逻辑——探测 `/health`，没有就 `detached` 静默拉起 `daemon.mjs`
+（无控制台窗口，等价于 `start-enhancer.cmd` 的第 2 步）。失败会写进 `daemon.log`，
+30s 内不重复尝试。
+
+| 场景 | 做法 |
+| --- | --- |
+| 想让守护进程跑在独立窗口里看日志 | `start-enhancer.cmd` |
+| 不想自动启动 | 设环境变量 `PE_AUTOSTART=off`（或 `PE_NO_AUTOSTART=1`） |
+| 想要"自动打开 cmd 窗口"而不是静默启动 | 设 `PE_AUTOSTART=window` |
+| 只探测状态 | `node daemon.mjs --status` |
+
+```bash
+node daemon.mjs --launch    # 手动：起守护进程，必要时以调试端口拉起 Antigravity
+```
+
+前提：Antigravity 必须带调试参数启动（`--remote-debugging-port=0 --remote-debugging-address=127.0.0.1`）。如果它已经在没有该参数的情况下运行，单实例机制会让新参数失效——请完全退出（含托盘）后重来。
+`--remote-debugging-port=0` 表示随机端口，守护进程从 `%APPDATA%\Antigravity\DevToolsActivePort` 读取真实端口。
+
+> 注意：自动启动只能拉起守护进程，**不能**给已经在运行的 Antigravity 补上调试参数。
+> 所以「关掉 Antigravity → 用 `start-enhancer.cmd` 重开」这一步仍然需要手动做一次，之后每次开机都走 auto。
+
+### 快捷键与排障
+
+- `Ctrl+Alt+E`：等价于点按钮。
+- 按钮没出现？看 `%USERPROFILE%\.gemini\antigravity\plugin_data\prompt-enhancer\daemon.log`，
+  常见原因：没有调试端口 / 页面还没加载完 / 输入框选择器变了（`node daemon.mjs --status` 先确认端口）。
+- 点按钮报「本地守护进程未运行」：`start-enhancer.cmd` 没启动或端口被占（默认 43117，会顺延）。
+- 想调选择器：`src/inject/injector.js` 顶部的 `COMPOSER_SELECTORS` / `FOOTER_SELECTOR`，改完 `node build.mjs`，
+  守护进程会在下一轮心跳自动重新注入新构建。
+
+### sidecar 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/health` | 进程、CDP 端口、已注入页面数 |
+| GET | `/state` | 当前模式、工作区、是否有 API Key |
+| POST | `/enhance` | `{prompt, workspacePath?}` → 增强结果；需 `x-pe-token`（`daemon.json` 里生成） |
+
+## Enhancement backends
+
+`设置 → 增强模式` 控制调用链。`自动` 按下列顺序尝试：
+
+| 顺序 | 后端 | 说明 |
+| --- | --- | --- |
+| 1 | **WorkBuddy CLI** | 调用本机 WorkBuddy CLI（`codebuddy -p`），消耗 WorkBuddy 额度，上下文最完整 |
+| 2 | **Gemini / OpenAI 兼容** | 需要填写 API Key |
+| 3 | **本地模板** | 零额度兜底，仅用扫描结果拼装结构 |
+
+也可强制单一后端：`workbuddy` / `llm` / `local`。
+
+### 启用 WorkBuddy CLI
+
+1. CLI 自动探测：`<盘符>:\WorkBuddy\resources\app.asar.unpacked\cli\bin\codebuddy`、`Program Files`、`LOCALAPPDATA`、npm 全局 `codebuddy.cmd`、`PATH`。也可在面板手动填写路径。
+2. CLI 必须已登录：终端运行 `codebuddy`（或 `cbc`）后输入 `/login` 完成一次登录；或在面板填入 `CODEBUDDY_AUTH_TOKEN`。
+3. 面板设置里点 **检测**：会发一次极短的真实改写请求，并把结果或错误回显到面板。
+
+调用约束：prompt 走 stdin（规避 Windows 中文参数乱码与命令注入）、`--tools ""`（纯文本改写，不触发工具）、`--no-session-persistence`（不写会话文件）、`stdio: ['ignore','pipe','pipe']` + 45s 超时；任何 CLI 输出都不会进入 MCP 的 `stdout`。
+
+## Build
+
+```bash
+node build.mjs            # -> dist/app.html（面板，单文件满足 CSP）+ dist/inject.js（注入脚本）
+node build.mjs --out=...  # 可选：app.html 输出到其他位置
+```
+
+修改 `src/app.js` / `src/app.html` 后必须重新构建，Antigravity 只读取 `dist/app.html`。
+修改 `src/inject/injector.js` 后同样要构建，守护进程心跳时发现 build 变化会自动重新注入。

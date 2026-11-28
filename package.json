@@ -1,0 +1,37 @@
+{
+  "name": "prompt-enhancer-mcp-app",
+  "version": "1.0.0",
+  "description": "An Antigravity MCP App plugin for workspace-aware prompt enhancement with WorkBuddy CLI, Gemini/OpenAI API, and zero-cost local fallback.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-app",
+    "prompt-enhancer",
+    "nodejs",
+    "workbuddy"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zYanzy/PromptEnhancer.git"
+  },
+  "homepage": "https://github.com/zYanzy/PromptEnhancer#readme",
+  "bugs": {
+    "url": "https://github.com/zYanzy/PromptEnhancer/issues"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "daemon": "node daemon.mjs --launch",
+    "status": "node daemon.mjs --status"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

@@ -21,6 +21,9 @@
   "bugs": {
     "url": "https://github.com/zYanzy/PromptEnhancer/issues"
   },
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "build": "node build.mjs",
     "daemon": "node daemon.mjs --launch",

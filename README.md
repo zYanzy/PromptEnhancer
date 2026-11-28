@@ -15,16 +15,33 @@ There are two front-ends on top of the same backend:
 
 ## Quick Start
 
-1. 克隆仓库并安装依赖、构建单文件 UI 与注入产物（生成 `dist/app.html` 与 `dist/inject.js`）：
+> **前置环境要求**：**Node.js >= 22.0.0**（`package.json` 中已声明 `engines.node`）。
+
+### 方式一（推荐）：克隆到自动发现目录
+
+直接克隆到 Antigravity 全局插件自动发现目录（无需手动修改 `plugins.json`）：
 
 ```bash
-git clone https://github.com/zYanzy/PromptEnhancer.git
-cd PromptEnhancer
+git clone https://github.com/zYanzy/PromptEnhancer.git ~/.gemini/config/plugins/PromptEnhancer
+cd ~/.gemini/config/plugins/PromptEnhancer
 npm install
 npm run build
 ```
 
-2. 在 Antigravity 全局配置 `~/.gemini/config/plugins.json` 中挂载插件目录：
+Windows PowerShell 示例：
+
+```powershell
+git clone https://github.com/zYanzy/PromptEnhancer.git "$env:USERPROFILE\.gemini\config\plugins\PromptEnhancer"
+cd "$env:USERPROFILE\.gemini\config\plugins\PromptEnhancer"
+npm.cmd install
+npm.cmd run build
+```
+
+`npm run build` 会打包生成单文件 UI `dist/app.html` 与注入脚本 `dist/inject.js`。构建完成后，在 Antigravity 的 **MCP Servers** 设置中刷新即可加载插件。
+
+### 方式二（备选）：挂载自定义目录
+
+如果仓库已克隆到其他路径，执行 `npm install` 与 `npm run build` 后，在 `~/.gemini/config/plugins.json` 中登记父目录与 `include_only`（**若该文件已存在，请将下列 entry 合并进已有 `entries` 数组，切勿直接覆盖原文件**）：
 
 ```json
 {
@@ -37,7 +54,14 @@ npm run build
 }
 ```
 
+### 首次使用
+
+- 安装并加载完成后，直接在右侧辅助栏打开 **提示词增强**（`aux_pane`）即可在全平台（Windows / macOS / Linux）使用。
+- 零配置默认使用本地项目上下文模板（零额度）；如需 AI 改写，可在面板 **⚙ 设置** 中填写 Gemini / OpenAI 兼容 API Key，或在终端运行 `codebuddy` 并执行 `/login` 完成登录。
+
 ## 在原生输入框里使用（CDP 注入）
+
+> **可选扩展说明**：此能力为可选扩展，当前仅适配 Windows，且需完全退出 Antigravity（含系统托盘）后带 `--remote-debugging-port=0` 参数重启方能生效；如只需标准插件功能，直接使用右侧栏「提示词增强」面板即可。
 
 Antigravity 的输入框不开放插件 API，无法直接注册按钮。因此采用「远程调试注入」：
 守护进程连上渲染进程的 CDP，用 `Runtime.evaluate` 把一段普通 JS 塞进页面，自己在输入框

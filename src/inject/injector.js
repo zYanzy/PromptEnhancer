@@ -38,6 +38,7 @@
     card: null,
     host: null,
     btn: null,
+    mode: "", // inline | pinned | float
     phase: "idle", // idle | busy | enhanced
     original: "",
     enhanced: "",
@@ -128,27 +129,113 @@
     return card.querySelector(FOOTER_SELECTOR) || card.querySelector('[class*="composer-footer"]');
   }
 
-  /** Where to place the chip: first group of the native footer, else floating. */
+  /* ------------------------------------------------- model label breathing */
+
+  /**
+   * Antigravity renders the model selector label in a span that it size-caps
+   * (`width/max-width: 164px`), so a long model name always shows as
+   * "Orchestrator Gemini 4 N…" — even when the toolbar row is half empty. The cap
+   * is not a space problem: with the whole 234px stats block gone the label stays
+   * 164px, and forcing the span to `max-content` is the only thing that reveals the
+   * full name.
+   *
+   * So: if that label is truncated, lift the cap and let the row reflow; roll back
+   * if the row would start overflowing (narrow window) or the app swaps the span.
+   *
+   * Inline `!important` is required: Antigravity's layout rules sit in a cascade
+   * layer, which beats plain stylesheet overrides but not inline declarations.
+   */
+  var LABEL_PROPS = ["max-width", "width", "flex"];
+  var labelFit = { el: null, applied: false };
+
+  function clearModelFit() {
+    if (!labelFit.applied) return;
+    for (var i = 0; i < LABEL_PROPS.length; i++) labelFit.el.style.removeProperty(LABEL_PROPS[i]);
+    labelFit.applied = false;
+    labelFit.el = null;
+  }
+
+  function rowOverflowPx(footer) {
+    return footer.lastElementChild.getBoundingClientRect().right - footer.getBoundingClientRect().right;
+  }
+
+  function fitModelName() {
+    if (cfg.fitModelName === false) {
+      clearModelFit();
+      return;
+    }
+    var footer = st.card && findFooter(st.card);
+    if (!footer) {
+      clearModelFit();
+      return;
+    }
+
+    // Keep an already-fixed label as long as the app has not replaced it.
+    if (labelFit.applied && labelFit.el && labelFit.el.isConnected && footer.contains(labelFit.el)) {
+      if (rowOverflowPx(footer) > 2) clearModelFit();
+      return;
+    }
+    clearModelFit();
+
+    var label = null;
+    var spans = footer.querySelectorAll('span[class*="text-ellipsis"]');
+    for (var i = 0; i < spans.length; i++) {
+      if (spans[i].scrollWidth > spans[i].clientWidth + 1) {
+        label = spans[i];
+        break;
+      }
+    }
+    if (!label) return; // nothing truncated
+
+    labelFit.el = label;
+    labelFit.applied = true;
+    label.style.setProperty("max-width", "none", "important");
+    label.style.setProperty("width", "max-content", "important");
+    label.style.setProperty("flex", "0 0 auto", "important");
+
+    if (rowOverflowPx(footer) > 2) clearModelFit(); // no room on this window width
+  }
+
+  /**
+   * Where to place the chip.
+   *
+   * The footer is genuinely full at this composer width, so ANY inline chip steals
+   * width from the model selector and gets its pill clipped — that looked like a
+   * broken model button. Pinned mode therefore parks the chip in the empty gutter
+   * to the right of the composer card (aligned with the toolbar row), which costs
+   * the native layout exactly zero.
+   *
+   * Only when the window is too narrow for a gutter do we fall back to an inline
+   * chip (inserted as its own footer flex item, never inside the model-selector
+   * group), and finally to a floating chip above the card.
+   */
   function resolveMount(composer) {
     var card =
       composer.closest(".surface-composer-card") ||
       composer.closest(".surface-composer") ||
       composer.parentElement;
     var footer = findFooter(card);
+
+    if (card) {
+      var rect = card.getBoundingClientRect();
+      if (window.innerWidth - rect.right >= 34) {
+        return { mode: "pinned", container: document.body, before: null, card: card };
+      }
+    }
+
     if (footer) {
-      var group = null;
-      for (var i = 0; i < footer.children.length; i++) {
+      var actions = null;
+      for (var i = footer.children.length - 1; i >= 0; i--) {
         var child = footer.children[i];
         if (child.tagName !== "DIV") continue;
-        var cls = String(child.className || "");
-        if (cls.indexOf("shrink-0") >= 0) continue; // right-side action group
-        group = child;
-        break;
+        if (String(child.className || "").indexOf("shrink-0") >= 0) {
+          actions = child;
+          break;
+        }
       }
-      if (group) return { mode: "inline", container: group, card: card };
-      return { mode: "inline", container: footer, card: card };
+      return { mode: "inline", container: footer, before: actions, card: card };
     }
-    if (card) return { mode: "float", container: document.body, card: card };
+    if (card) return { mode: "float", container: document.body, before: null, card: card };
     return null;
   }
 
@@ -157,11 +244,14 @@
   function ensureStyle() {
     if (document.getElementById("pe-style")) return;
     var css = [
-      ".pe-inline-host{display:flex;align-items:center;margin-left:2px;flex:0 0 auto}",
-      ".pe-btn{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 8px;border-radius:999px;",
-      "border:1px solid rgba(127,127,127,.32);background:transparent;color:inherit;font:inherit;font-size:11px;",
-      "line-height:1;letter-spacing:.2px;cursor:pointer;opacity:.78;transition:opacity .15s,background .15s,border-color .15s;",
-      "white-space:nowrap;user-select:none}",
+      ".pe-inline-host{display:flex;align-items:center;flex:0 0 auto;position:relative;z-index:2;margin:0 8px 0 6px}",
+      ".pe-btn{display:inline-flex;align-items:center;justify-content:center;gap:0;width:28px;height:24px;padding:0;",
+      "border-radius:999px;border:1px solid rgba(127,127,127,.32);background:transparent;color:inherit;",
+      "font:inherit;font-size:11px;line-height:1;letter-spacing:.2px;cursor:pointer;opacity:.78;",
+      "transition:opacity .15s,background .15s,border-color .15s,width .12s;white-space:nowrap;user-select:none}",
+      ".pe-txt{display:none}",
+      '.pe-btn[data-phase="busy"]{width:auto;gap:4px;padding:0 8px}',
+      '.pe-btn[data-phase="busy"] .pe-txt{display:inline}',
       ".pe-btn:hover{opacity:1;background:rgba(127,127,127,.14)}",
       ".pe-btn:active{transform:translateY(.5px)}",
       '.pe-btn[data-phase="busy"]{opacity:.55;cursor:progress}',
@@ -169,6 +259,9 @@
       '.pe-btn[data-phase="enhanced"]{opacity:1;color:#4c8dff;border-color:rgba(76,141,255,.55)}',
       '@keyframes pe-spin{to{transform:rotate(360deg)}}',
       ".pe-float{position:fixed;z-index:2147483000;display:flex;align-items:center;pointer-events:auto}",
+      ".pe-pinned{position:fixed;z-index:2147483000;display:flex;align-items:center;pointer-events:auto;",
+      "opacity:.85;transition:opacity .15s}",
+      ".pe-pinned:hover{opacity:1}",
       ".pe-toasts{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:2147483001;",
       "display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}",
       ".pe-toast{max-width:520px;padding:8px 14px;border-radius:10px;font:500 12px/1.5 -apple-system,'Segoe UI',system-ui,sans-serif;",
@@ -240,14 +333,15 @@
     if (phase === "busy") {
       st.busyStarted = Date.now();
       icon.textContent = "◌";
-      label.textContent = "增强中";
+      label.textContent = "0s";
       st.btn.disabled = true;
       st.btn.title = "正在结合工作区上下文增强…";
+      st.btn.setAttribute("aria-label", "正在增强提示词");
       stopTicker();
       st.ticker = setInterval(function () {
         if (!st.btn) return;
         var s = Math.round((Date.now() - st.busyStarted) / 1000);
-        st.btn.querySelector(".pe-txt").textContent = "增强中 " + s + "s";
+        st.btn.querySelector(".pe-txt").textContent = s + "s";
       }, 1000);
       return;
     }
@@ -255,12 +349,14 @@
     st.btn.disabled = false;
     if (phase === "enhanced") {
       icon.textContent = "↩";
-      label.textContent = "还原";
+      label.textContent = "";
       st.btn.title = "还原为原始提示词（若已手动编辑则改为再次增强）· Ctrl+Alt+E";
+      st.btn.setAttribute("aria-label", "还原提示词");
     } else {
       icon.textContent = "✦";
-      label.textContent = "增强";
+      label.textContent = "";
       st.btn.title = "结合当前工作区上下文增强提示词 · Ctrl+Alt+E";
+      st.btn.setAttribute("aria-label", "增强提示词");
     }
   }
 
@@ -276,8 +372,9 @@
     btn.type = "button";
     btn.className = "pe-btn";
     btn.dataset.phase = st.phase;
-    btn.innerHTML = '<span class="pe-ico">✦</span><span class="pe-txt">增强</span>';
+    btn.innerHTML = '<span class="pe-ico">✦</span><span class="pe-txt"></span>';
     btn.title = "结合当前工作区上下文增强提示词 · Ctrl+Alt+E";
+    btn.setAttribute("aria-label", "增强提示词");
     btn.addEventListener("mousedown", function (e) {
       e.preventDefault(); // keep the caret in the composer
     });
@@ -295,6 +392,7 @@
       st.host = null;
       st.btn = null;
     }
+    st.mode = "";
   }
 
   /* ------------------------------------------------------------ text writing */
@@ -396,28 +494,63 @@
     var plan = resolveMount(composer);
     if (!plan) return;
     st.card = plan.card;
+    fitModelName();
 
-    if (st.host && st.host.isConnected && st.host.parentElement === plan.container) return;
+    var modeChanged = st.mode && st.mode !== plan.mode;
+    if (modeChanged) detachChip();
+
+    if (st.host && st.host.isConnected) {
+      if (st.host.parentElement === plan.container) {
+        // Same container: make sure it still sits in the right slot (React may
+        // reorder its own children around ours).
+        if (st.host.nextElementSibling === plan.before && (!plan.before || plan.before.parentElement === plan.container)) {
+          if (plan.mode !== "inline") placeAnchor();
+          return;
+        }
+        if (plan.before && plan.before.parentElement === plan.container) {
+          plan.container.insertBefore(st.host, plan.before);
+        } else {
+          plan.container.appendChild(st.host);
+        }
+        return;
+      }
+      detachChip();
+    }
 
     detachChip();
     ensureStyle();
     var host = document.createElement("div");
-    host.className = plan.mode === "inline" ? "pe-inline-host" : "pe-float pe-inline-host";
+    host.className =
+      plan.mode === "inline" ? "pe-inline-host" : plan.mode === "pinned" ? "pe-pinned" : "pe-float pe-inline-host";
     var btn = createChip();
     host.appendChild(btn);
-    plan.container.appendChild(host);
+    if (plan.before && plan.before.parentElement === plan.container) {
+      plan.container.insertBefore(host, plan.before);
+    } else {
+      plan.container.appendChild(host);
+    }
     st.host = host;
     st.btn = btn;
+    st.mode = plan.mode;
     setPhase(st.phase === "busy" ? "idle" : st.phase);
-    if (plan.mode === "float") placeFloat();
+    if (plan.mode !== "inline") placeAnchor();
   }
 
-  function placeFloat() {
-    if (!st.host || !st.card || st.host.className.indexOf("pe-float") < 0) return;
-    var r = st.card.getBoundingClientRect();
-    if (!r.width) return;
-    st.host.style.left = Math.max(8, r.right - 92) + "px";
-    st.host.style.top = Math.max(8, r.top - 30) + "px";
+  /** Keep the out-of-flow chip glued to the composer while the layout moves. */
+  function placeAnchor() {
+    if (!st.host || !st.card) return;
+    if (st.mode === "inline") return;
+    var cardRect = st.card.getBoundingClientRect();
+    if (!cardRect.width) return;
+    if (st.mode === "pinned") {
+      var footer = findFooter(st.card) || st.card;
+      var fr = footer.getBoundingClientRect();
+      st.host.style.left = Math.round(cardRect.right + 8) + "px";
+      st.host.style.top = Math.round(fr.top + (fr.height - 24) / 2) + "px";
+      return;
+    }
+    st.host.style.left = Math.max(8, cardRect.right - 92) + "px";
+    st.host.style.top = Math.max(8, cardRect.top - 30) + "px";
   }
 
   /* ---------------------------------------------------------------- network */
@@ -540,6 +673,7 @@
   function dispose() {
     st.disposed = true;
     stopTicker();
+    clearModelFit();
     st.watchers.forEach(function (w) {
       try {
         w.disconnect();
@@ -556,8 +690,8 @@
     detachChip();
     document.removeEventListener("input", onInput, true);
     document.removeEventListener("keydown", onKeydown, true);
-    window.removeEventListener("resize", placeFloat);
-    window.removeEventListener("scroll", placeFloat, true);
+    window.removeEventListener("resize", placeAnchor);
+    window.removeEventListener("scroll", placeAnchor, true);
     var style = document.getElementById("pe-style");
     if (style) style.remove();
     var toasts = document.getElementById("pe-toasts");
@@ -578,13 +712,13 @@
 
     document.addEventListener("input", onInput, true);
     document.addEventListener("keydown", onKeydown, true);
-    window.addEventListener("resize", placeFloat);
-    window.addEventListener("scroll", placeFloat, true);
+    window.addEventListener("resize", placeAnchor);
+    window.addEventListener("scroll", placeAnchor, true);
 
     // Safety net: React re-renders can drop foreign nodes, and the composer can
     // be swapped when switching conversations.
     st.timers.push(setInterval(mount, 1500));
-    st.timers.push(setInterval(placeFloat, 500));
+    st.timers.push(setInterval(placeAnchor, 500));
 
     window.__promptEnhancer = {
       version: VERSION,

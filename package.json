@@ -1,6 +1,6 @@
 {
   "name": "prompt-enhancer-mcp-app",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "An Antigravity MCP App plugin for workspace-aware prompt enhancement with WorkBuddy CLI, Gemini/OpenAI API, and zero-cost local fallback.",
   "license": "MIT",
   "private": true,

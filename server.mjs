@@ -91,7 +91,7 @@ async function buildState(settings, scan, opts = {}) {
 }
 
 const server = new McpServer(
-  { name: "prompt-enhancer", version: "1.0.0" },
+  { name: "prompt-enhancer", version: "1.1.0" },
   { capabilities: { tools: {}, resources: {} } }
 );
 

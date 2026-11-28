@@ -99,10 +99,16 @@ const TOKEN = loadToken();
 
 /* --------------------------------------------------------------- injection */
 
+// Undocumented knob: the injector lifts Antigravity's 164px cap on the model
+// selector label so long names are not cut to "…4 N…". PE_FIT_MODEL=off keeps the
+// native truncated label. The flag is folded into the build id so flipping it
+// forces a re-injection on the next heartbeat.
+const FIT_MODEL = !/^(off|0|false|no)$/i.test(String(process.env.PE_FIT_MODEL || ""));
+
 function readBundle() {
   const src = fs.readFileSync(INJECT_PATH, "utf8");
-  const build = crypto.createHash("sha1").update(src).digest("hex").slice(0, 12);
-  return { src, build };
+  const hash = crypto.createHash("sha1").update(src).digest("hex").slice(0, 12);
+  return { src, build: FIT_MODEL ? hash : `${hash}n` };
 }
 
 function antigravityExe() {
@@ -132,6 +138,7 @@ async function injectInto(target, session, build, src) {
     token: TOKEN,
     build,
     workspacePath: settings.workspacePath || "",
+    fitModelName: FIT_MODEL,
   };
   await session.evaluate(`window.__PE_CONFIG__ = ${JSON.stringify(cfg)}; true`);
   await session.evaluate(src, { timeoutMs: 25000 });

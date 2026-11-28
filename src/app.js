@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "Prompt Enhancer", version: "1.0.0" });
+const app = new App({ name: "Prompt Enhancer", version: "1.1.0" });
 
 const els = {
   workspaceInput: document.getElementById("workspace-input"),

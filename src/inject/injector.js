@@ -44,6 +44,8 @@
     enhanced: "",
     ticker: 0,
     busyStarted: 0,
+    tip: null,
+    tipTimer: 0,
     disposed: false,
     watchers: [],
     timers: [],
@@ -270,6 +272,18 @@
       ".pe-toast.pe-show{opacity:1;transform:translateY(0)}",
       ".pe-toast[data-kind='error']{background:rgba(120,26,30,.96);border-color:rgba(255,120,120,.28)}",
       ".pe-toast[data-kind='ok']{border-color:rgba(76,141,255,.35)}",
+      ".pe-tip{position:fixed;z-index:2147483002;max-width:340px;padding:9px 12px 8px;border-radius:10px;",
+      "background:rgba(24,24,26,.96);color:#f4f4f5;border:1px solid rgba(255,255,255,.12);",
+      "box-shadow:0 10px 28px rgba(0,0,0,.36);font:12px/1.55 -apple-system,'Segoe UI',system-ui,sans-serif;",
+      "text-align:left;opacity:0;visibility:hidden;transform:translateY(4px);pointer-events:none;",
+      "transition:opacity .14s,transform .14s,visibility .14s}",
+      ".pe-tip.pe-show{opacity:1;visibility:visible;transform:none}",
+      ".pe-tip-h{font-weight:600;font-size:12.5px;margin-bottom:3px;letter-spacing:.2px}",
+      ".pe-tip-row{color:#d6d6db}",
+      ".pe-tip-name{font-weight:600}",
+      ".pe-tip-path{color:#9a9aa2;word-break:normal;overflow-wrap:anywhere}",
+      ".pe-tip-note{margin-top:3px;color:#b9b9c0}",
+      ".pe-tip-foot{margin-top:5px;color:#7f7f88;font-size:11px;letter-spacing:.2px}",
     ].join("");
     var style = document.createElement("style");
     style.id = "pe-style";
@@ -322,6 +336,216 @@
     wrap.style.maxWidth = Math.round(Math.min(620, Math.max(240, r.width - 24))) + "px";
   }
 
+  /* -------------------------------------------------------- workspace facts */
+
+  /**
+   * What workspace is this window actually showing?
+   *
+   * The daemon only knows the plugin settings (often empty), while one Antigravity
+   * window can be a project and another a pure chat. So the chip reads it from the
+   * page: the breadcrumb carries the project name, and the path is taken from an
+   * opened file's `title` by cutting at the segment that equals that name — which
+   * never guesses a parent that the name does not confirm.
+   *
+   * Cached briefly because the tooltip is rebuilt on every hover / phase change,
+   * and invalidated when the URL changes (project switch happens without reload).
+   */
+  var WS_CACHE = { href: "", at: 0, value: null };
+  var PROJECT_ATTR = "Project: ";
+  // Antigravity represents "no project" with a sentinel id instead of an absent
+  // param, and its title reads "<conversation> - Outside of Project - Antigravity".
+  var OUTSIDE_PROJECT_IDS = { "outside-of-project": 1 };
+  var OUTSIDE_PROJECT_NAMES = /^(?:outside of project|no project|无项目|无工作区)$/i;
+
+  function baseName(p) {
+    var s = String(p || "").replace(/[\\/]+$/, "");
+    var i = Math.max(s.lastIndexOf("\\"), s.lastIndexOf("/"));
+    return i >= 0 ? s.slice(i + 1) : s;
+  }
+
+  function sameName(a, b) {
+    return String(a || "").toLowerCase() === String(b || "").toLowerCase();
+  }
+
+  /** Let long paths wrap after separators instead of mid-word ("antig / ravity"). */
+  function breakablePath(p) {
+    return String(p || "").replace(/([\\/])/g, "$1\u200b");
+  }
+
+  function detectWorkspace() {
+    var href = location.href;
+    if (WS_CACHE.value && WS_CACHE.href === href && Date.now() - WS_CACHE.at < 2000) {
+      return WS_CACHE.value;
+    }
+
+    var projectId = "";
+    try {
+      projectId = new URL(href).searchParams.get("project") || "";
+    } catch (e) {
+      /* keep empty */
+    }
+    // Only the sentinel counts as "no project": a missing param must not hide a
+    // real workspace, since older/newer builds may omit it. The name filter below
+    // still catches a "Outside of Project" title when the param is absent.
+    var outside = Boolean(projectId) && OUTSIDE_PROJECT_IDS[projectId.toLowerCase()] === 1;
+
+    var name = "";
+    if (!outside) {
+      var crumb = document.querySelector('a[data-testid="breadcrumb-segment"][aria-label^="Project: "]');
+      if (crumb) name = String(crumb.getAttribute("aria-label") || "").slice(PROJECT_ATTR.length).trim();
+      if (!name) {
+        // Fallback: "<conversation> - <project> - Antigravity"
+        var parts = String(document.title || "").split(" - ");
+        if (parts.length >= 3 && /antigravity/i.test(parts[parts.length - 1])) {
+          name = parts[parts.length - 2].trim();
+        }
+      }
+      if (name && OUTSIDE_PROJECT_NAMES.test(name)) name = "";
+    }
+
+    var path = "";
+    if (name) {
+      var known = String(cfg.workspacePath || "");
+      if (known && sameName(baseName(known), name)) path = known;
+      if (!path) {
+        var nodes = document.querySelectorAll("[title]");
+        for (var i = 0; i < nodes.length && !path; i++) {
+          var v = String(nodes[i].getAttribute("title") || "");
+          if (!/^(?:[A-Za-z]:[\\/]|\/)/.test(v)) continue;
+          var sep = v.indexOf("\\") >= 0 ? "\\" : "/";
+          var segs = v.split(sep);
+          for (var j = segs.length - 1; j > 0; j--) {
+            if (sameName(segs[j], name)) {
+              path = segs.slice(0, j + 1).join(sep);
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    var value = { name: name, path: path, has: Boolean(name) };
+    WS_CACHE = { href: href, at: Date.now(), value: value };
+    return value;
+  }
+
+  /* -------------------------------------------------------------- tooltip */
+
+  var TIP_ID = "pe-tip";
+
+  function noteFor(hasWorkspace) {
+    if (st.phase === "busy") {
+      return hasWorkspace ? "正在结合当前工作区上下文增强，请稍候…" : "正在基于输入内容增强，请稍候…";
+    }
+    if (st.phase === "enhanced") return "点击将还原为增强前的原文，再次点击可重新增强。";
+    return hasWorkspace
+      ? "点击将结合当前工作区上下文增强输入内容，再次点击可还原原文。"
+      : "当前为纯对话窗口，点击将直接基于输入内容进行提示词增强，再次点击可还原原文。";
+  }
+
+  function ensureTip() {
+    var tip = document.getElementById(TIP_ID);
+    if (tip && tip.isConnected) {
+      st.tip = tip;
+      return tip;
+    }
+    ensureStyle();
+    tip = document.createElement("div");
+    tip.id = TIP_ID;
+    tip.className = "pe-tip";
+    tip.setAttribute("role", "tooltip");
+    document.body.appendChild(tip);
+    st.tip = tip;
+    return tip;
+  }
+
+  /** Rebuild the tooltip text: title, workspace line, action line, shortcut. */
+  function fillTip(tip) {
+    var ws = detectWorkspace();
+    tip.textContent = "";
+
+    var head = document.createElement("div");
+    head.className = "pe-tip-h";
+    head.textContent = "提示词增强";
+    tip.appendChild(head);
+
+    var row = document.createElement("div");
+    row.className = "pe-tip-row";
+    row.appendChild(document.createTextNode("当前工作区："));
+    if (ws.has) {
+      var nameEl = document.createElement("span");
+      nameEl.className = "pe-tip-name";
+      nameEl.textContent = ws.name;
+      row.appendChild(nameEl);
+      if (ws.path) {
+        var pathEl = document.createElement("span");
+        pathEl.className = "pe-tip-path";
+        pathEl.textContent = "（" + breakablePath(ws.path) + "）";
+        row.appendChild(pathEl);
+      }
+    } else {
+      row.appendChild(document.createTextNode("无工作区"));
+    }
+    tip.appendChild(row);
+
+    var note = document.createElement("div");
+    note.className = "pe-tip-row pe-tip-note";
+    note.textContent = noteFor(ws.has);
+    tip.appendChild(note);
+
+    var foot = document.createElement("div");
+    foot.className = "pe-tip-foot";
+    foot.textContent = st.phase === "busy" ? "" : "Ctrl+Alt+E";
+    if (foot.textContent) tip.appendChild(foot);
+    return ws;
+  }
+
+  function placeTip() {
+    var tip = st.tip;
+    if (!tip || !tip.isConnected || !tip.classList.contains("pe-show") || !st.btn) return;
+    var b = st.btn.getBoundingClientRect();
+    var w = tip.offsetWidth;
+    var h = tip.offsetHeight;
+    var left = Math.min(Math.max(8, b.right - w), Math.max(8, window.innerWidth - w - 8));
+    var top = b.top - h - 8;
+    if (top < 8) top = b.bottom + 8;
+    tip.style.left = Math.round(left) + "px";
+    tip.style.top = Math.round(top) + "px";
+  }
+
+  function showTip() {
+    if (!st.btn || st.disposed) return;
+    clearTimeout(st.tipTimer);
+    var tip = ensureTip();
+    var ws = fillTip(tip);
+    st.btn.setAttribute("aria-describedby", TIP_ID);
+    st.btn.setAttribute("aria-label", tipAria(ws.has));
+    tip.classList.add("pe-show");
+    placeTip();
+  }
+
+  function hideTip(immediate) {
+    clearTimeout(st.tipTimer);
+    var tip = st.tip || document.getElementById(TIP_ID);
+    if (!tip) return;
+    if (immediate) tip.classList.remove("pe-show");
+    else st.tipTimer = setTimeout(function () { tip.classList.remove("pe-show"); }, 80);
+  }
+
+  function tipAria(hasWorkspace) {
+    if (st.phase === "busy") return "正在增强提示词";
+    if (st.phase === "enhanced") return "还原提示词";
+    return hasWorkspace ? "增强提示词（当前工作区：" + detectWorkspace().name + "）" : "增强提示词（无工作区）";
+  }
+
+  /** Keep the visible tooltip in sync after a phase change. */
+  function syncTip() {
+    var tip = st.tip;
+    if (!tip || !tip.isConnected || !tip.classList.contains("pe-show")) return;
+    fillTip(tip);
+    placeTip();
+  }
+
   /* ------------------------------------------------------------------- chip */
 
   function setPhase(phase) {
@@ -335,8 +559,8 @@
       icon.textContent = "◌";
       label.textContent = "0s";
       st.btn.disabled = true;
-      st.btn.title = "正在结合工作区上下文增强…";
       st.btn.setAttribute("aria-label", "正在增强提示词");
+      syncTip();
       stopTicker();
       st.ticker = setInterval(function () {
         if (!st.btn) return;
@@ -350,14 +574,13 @@
     if (phase === "enhanced") {
       icon.textContent = "↩";
       label.textContent = "";
-      st.btn.title = "还原为原始提示词（若已手动编辑则改为再次增强）· Ctrl+Alt+E";
       st.btn.setAttribute("aria-label", "还原提示词");
     } else {
       icon.textContent = "✦";
       label.textContent = "";
-      st.btn.title = "结合当前工作区上下文增强提示词 · Ctrl+Alt+E";
       st.btn.setAttribute("aria-label", "增强提示词");
     }
+    syncTip();
   }
 
   function stopTicker() {
@@ -373,20 +596,31 @@
     btn.className = "pe-btn";
     btn.dataset.phase = st.phase;
     btn.innerHTML = '<span class="pe-ico">✦</span><span class="pe-txt"></span>';
-    btn.title = "结合当前工作区上下文增强提示词 · Ctrl+Alt+E";
+    // No native `title`: the chip shows a custom tooltip so the copy can carry the
+    // workspace name/path and the current action, and can be styled/wrapped.
     btn.setAttribute("aria-label", "增强提示词");
     btn.addEventListener("mousedown", function (e) {
       e.preventDefault(); // keep the caret in the composer
     });
+    btn.addEventListener("mouseenter", showTip);
+    btn.addEventListener("mouseleave", function () {
+      hideTip();
+    });
+    btn.addEventListener("focus", showTip);
+    btn.addEventListener("blur", function () {
+      hideTip(true);
+    });
     btn.addEventListener("click", function (e) {
       e.preventDefault();
       e.stopPropagation();
+      hideTip(true);
       toggle();
     });
     return btn;
   }
 
   function detachChip() {
+    hideTip(true);
     if (st.host) {
       st.host.remove();
       st.host = null;
@@ -539,18 +773,20 @@
   /** Keep the out-of-flow chip glued to the composer while the layout moves. */
   function placeAnchor() {
     if (!st.host || !st.card) return;
-    if (st.mode === "inline") return;
     var cardRect = st.card.getBoundingClientRect();
     if (!cardRect.width) return;
-    if (st.mode === "pinned") {
-      var footer = findFooter(st.card) || st.card;
-      var fr = footer.getBoundingClientRect();
-      st.host.style.left = Math.round(cardRect.right + 8) + "px";
-      st.host.style.top = Math.round(fr.top + (fr.height - 24) / 2) + "px";
-      return;
+    if (st.mode !== "inline") {
+      if (st.mode === "pinned") {
+        var footer = findFooter(st.card) || st.card;
+        var fr = footer.getBoundingClientRect();
+        st.host.style.left = Math.round(cardRect.right + 8) + "px";
+        st.host.style.top = Math.round(fr.top + (fr.height - 24) / 2) + "px";
+      } else {
+        st.host.style.left = Math.max(8, cardRect.right - 92) + "px";
+        st.host.style.top = Math.max(8, cardRect.top - 30) + "px";
+      }
     }
-    st.host.style.left = Math.max(8, cardRect.right - 92) + "px";
-    st.host.style.top = Math.max(8, cardRect.top - 30) + "px";
+    placeTip();
   }
 
   /* ---------------------------------------------------------------- network */
@@ -628,9 +864,12 @@
 
     setPhase("busy");
     try {
+      // Prefer the workspace of *this* window: the daemon's settings can be empty
+      // (or belong to another window), while the page always knows its project.
+      var ws = detectWorkspace();
       var data = await post("/enhance", {
         prompt: prompt,
-        workspacePath: cfg.workspacePath || "",
+        workspacePath: cfg.workspacePath || ws.path || "",
       });
       var written = await writeComposer(el, data.enhancedPrompt || "");
       if (!written) throw new Error("已生成增强结果，但写入输入框失败");
@@ -687,7 +926,11 @@
       clearTimeout(t);
     });
     st.timers = [];
+    clearTimeout(st.tipTimer);
     detachChip();
+    var tip = document.getElementById(TIP_ID);
+    if (tip) tip.remove();
+    st.tip = null;
     document.removeEventListener("input", onInput, true);
     document.removeEventListener("keydown", onKeydown, true);
     window.removeEventListener("resize", placeAnchor);
@@ -751,6 +994,10 @@
               }
             : null,
           mount: plan ? { mode: plan.mode, footer: Boolean(findFooter(plan.card)) } : null,
+          workspace: (function (w) {
+            return { name: w.name, path: w.path, hasWorkspace: w.has };
+          })(detectWorkspace()),
+          tooltip: st.tip ? st.tip.classList.contains("pe-show") : false,
           mounted: Boolean(st.host && st.host.isConnected),
         };
       },

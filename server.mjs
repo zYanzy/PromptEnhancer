@@ -82,6 +82,7 @@ async function buildState(settings, scan, opts = {}) {
   const wb = await probeWorkBuddyVersion(settings, { force: Boolean(opts.probe) });
   return {
     scan,
+    workspaceSource: opts.workspaceSource || (scan?.valid ? "unknown" : "none"),
     settings: publicSettings(settings, {
       workbuddy: { ...wb, ...workbuddyRuntimeState() },
       workbuddyModels: opts.models ?? getCachedWorkBuddyModels(),
@@ -142,7 +143,7 @@ registerAppTool(
     const settings = loadSettings(DATA_DIR);
     const resolved = await resolveAndRememberWorkspace(workspacePath, settings);
     const scan = await scanWorkspace(resolved.path, initialPrompt || "");
-    const state = await buildState(settings, scan);
+    const state = await buildState(settings, scan, { workspaceSource: resolved.source });
     return {
       content: [
         {
@@ -178,7 +179,10 @@ registerAppTool(
     const settings = loadSettings(DATA_DIR);
     const resolved = await resolveAndRememberWorkspace(workspacePath, settings);
     const scan = await scanWorkspace(resolved.path);
-    const state = await buildState(settings, scan, { probe: Boolean(probe) });
+    const state = await buildState(settings, scan, {
+      probe: Boolean(probe),
+      workspaceSource: resolved.source,
+    });
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: state,
@@ -199,6 +203,7 @@ registerAppTool(
       model: z.string().optional(),
       apiKey: z.string().optional(),
       workspacePath: z.string().optional(),
+      workspaceScanRoots: z.string().optional(),
       workbuddyCliPath: z.string().optional(),
       workbuddyModel: z.string().optional(),
       workbuddyEffort: z.enum(["", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
@@ -220,7 +225,10 @@ registerAppTool(
     }
     const resolved = await resolveWorkspace(updated.workspacePath, server, updated, __dirname);
     const scan = await scanWorkspace(resolved.path);
-    const state = await buildState(updated, scan, { probe: Boolean(args.workbuddyCliPath) });
+    const state = await buildState(updated, scan, {
+      probe: Boolean(args.workbuddyCliPath),
+      workspaceSource: resolved.source,
+    });
     return {
       content: [{ type: "text", text: "saved" }],
       structuredContent: state,
@@ -267,7 +275,7 @@ registerAppTool(
     }
 
     const models = wb.found ? await probeWorkBuddyModels(settings, { force: true }) : [];
-    const state = await buildState(settings, scan, { models });
+    const state = await buildState(settings, scan, { models, workspaceSource: resolved.source });
     return {
       content: [{ type: "text", text: "probed" }],
       structuredContent: { ...state, workbuddyCheck: check },

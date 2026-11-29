@@ -40,6 +40,7 @@ const DEFAULT_SETTINGS = {
   model: "",
   apiKey: "",
   workspacePath: "",
+  workspaceScanRoots: "",
   workbuddyCliPath: "",
   workbuddyModel: "",
   workbuddyEffort: "",
@@ -101,6 +102,7 @@ export function publicSettings(settings, extra = {}) {
     model: settings.model || "",
     hasApiKey: Boolean(settings.apiKey),
     workspacePath: settings.workspacePath || "",
+    workspaceScanRoots: settings.workspaceScanRoots || "",
     workbuddyCliPath: settings.workbuddyCliPath || "",
     workbuddyModel: settings.workbuddyModel || "",
     workbuddyEffort: normalizeWorkBuddyEffort(settings.workbuddyEffort),
@@ -143,6 +145,12 @@ function isProjectRoot(dirPath) {
   );
 }
 
+function isInstalledPluginDir(dirPath) {
+  if (!dirPath) return false;
+  const norm = path.resolve(String(dirPath)).replace(/\\/g, "/").toLowerCase();
+  return norm.includes("/.gemini/config/plugins/");
+}
+
 /**
  * Normalize a raw workspace candidate (strip matching quotes, convert file:// URI,
  * expand ~/ or ~\, and map a file path to its parent directory).
@@ -172,6 +180,10 @@ export function normalizeWorkspaceCandidate(raw) {
 }
 
 export async function resolveWorkspace(explicitPath, server, settings, pluginRoot) {
+  if (String(explicitPath || "").trim() === "__NONE__") {
+    return { path: "", source: "none" };
+  }
+
   const inputDir = normalizeWorkspaceCandidate(explicitPath);
   if (inputDir) {
     return { path: inputDir, source: "input" };
@@ -202,13 +214,13 @@ export async function resolveWorkspace(explicitPath, server, settings, pluginRoo
 
   for (const line of String(settings?.recentWorkspaces || "").split(/\r?\n/)) {
     const recentDir = normalizeWorkspaceCandidate(line);
-    if (recentDir) {
+    if (recentDir && !isInstalledPluginDir(recentDir)) {
       return { path: recentDir, source: "recent" };
     }
   }
 
   const cwd = normalizeWorkspaceCandidate(process.cwd());
-  if (cwd) {
+  if (cwd && !isInstalledPluginDir(cwd)) {
     const normCwd = IS_WINDOWS ? cwd.toLowerCase() : cwd;
     const normHome = IS_WINDOWS ? path.resolve(os.homedir()).toLowerCase() : path.resolve(os.homedir());
     const normPlugin = pluginRoot
@@ -1536,50 +1548,94 @@ export async function enhanceWithWorkBuddy(rawPrompt, scan, settings = {}) {
 /* ------------------------ workspace hints ------------------------ */
 
 export function suggestWorkspaces(settings = {}) {
+  const MAX_SUGGESTIONS = 12;
   const out = [];
   const add = (p) => {
     const resolved = p ? path.resolve(String(p)) : "";
-    if (resolved && isDir(resolved) && !out.some((x) => x.toLowerCase() === resolved.toLowerCase())) {
+    if (
+      resolved &&
+      isDir(resolved) &&
+      !isInstalledPluginDir(resolved) &&
+      !out.some((x) => (IS_WINDOWS ? x.toLowerCase() === resolved.toLowerCase() : x === resolved))
+    ) {
       out.push(resolved);
     }
   };
 
   for (const item of String(settings.recentWorkspaces || "").split(/\r?\n/)) add(item.trim());
 
-  const home = os.homedir();
-  const quickRoots = IS_WINDOWS
-    ? [process.env.USERPROFILE, path.join(home, "Desktop"), path.join(home, "Documents"), path.join(home, "source")]
-    : [home, path.join(home, "Desktop"), path.join(home, "Documents"), path.join(home, "code")];
-
-  for (const root of quickRoots) {
-    if (!root || !isDir(root) || out.length >= 8) continue;
+  const scanRootChildren = (root, { requireProjectMarker }) => {
+    if (!root || !isDir(root) || out.length >= MAX_SUGGESTIONS) return;
     let entries = [];
     try {
       entries = fs.readdirSync(root, { withFileTypes: true });
     } catch {
-      continue;
+      return;
     }
+    const marked = [];
+    const plain = [];
     for (const entry of entries) {
-      if (!entry.isDirectory() || out.length >= 8) continue;
+      if (!entry.isDirectory()) continue;
       if (entry.name.startsWith(".") || IGNORE_DIRS.has(entry.name)) continue;
       const full = path.join(root, entry.name);
-      if (isProjectRoot(full)) add(full);
+      if (isInstalledPluginDir(full)) continue;
+      if (isProjectRoot(full)) marked.push(full);
+      else if (!requireProjectMarker) plain.push(full);
+    }
+    for (const full of [...marked, ...plain]) {
+      if (out.length >= MAX_SUGGESTIONS) break;
+      add(full);
+    }
+  };
+
+  // 1) User-configured scan roots (newline or semicolon separated)
+  const customRoots = String(settings.workspaceScanRoots || "")
+    .split(/[\r\n;]+/)
+    .map((s) => normalizeWorkspaceCandidate(s))
+    .filter(Boolean);
+  for (const root of customRoots) {
+    scanRootChildren(root, { requireProjectMarker: false });
+  }
+
+  // 2) Sibling projects next to saved / recent workspaces
+  const home = os.homedir();
+  const normHome = IS_WINDOWS ? path.resolve(home).toLowerCase() : path.resolve(home);
+  const inferredRoots = new Set();
+  for (const p of [settings.workspacePath, ...String(settings.recentWorkspaces || "").split(/\r?\n/)]) {
+    const norm = normalizeWorkspaceCandidate(p);
+    if (!norm || isInstalledPluginDir(norm)) continue;
+    const parent = path.dirname(norm);
+    const normParent = IS_WINDOWS ? parent.toLowerCase() : parent;
+    if (parent && parent !== norm && normParent !== normHome && !isInstalledPluginDir(parent)) {
+      inferredRoots.add(parent);
     }
   }
-  return out.slice(0, 6);
+  for (const root of inferredRoots) {
+    scanRootChildren(root, { requireProjectMarker: false });
+  }
+
+  // 3) Common default roots
+  const quickRoots = IS_WINDOWS
+    ? [process.env.USERPROFILE, path.join(home, "Desktop"), path.join(home, "Documents"), path.join(home, "source")]
+    : [home, path.join(home, "Desktop"), path.join(home, "Documents"), path.join(home, "code")];
+  for (const root of quickRoots) {
+    scanRootChildren(root, { requireProjectMarker: true });
+  }
+
+  return out.slice(0, MAX_SUGGESTIONS);
 }
 
 export function rememberWorkspace(dataDir, workspacePath) {
   const normalized = normalizeWorkspaceCandidate(workspacePath);
-  if (!normalized) return;
+  if (!normalized || isInstalledPluginDir(normalized)) return;
   const settings = loadSettings(dataDir);
   const existing = String(settings.recentWorkspaces || "")
     .split(/\r?\n/)
     .map((s) => s.trim())
-    .filter(Boolean);
+    .filter((s) => Boolean(s) && !isInstalledPluginDir(s));
   const samePath = (a, b) => (IS_WINDOWS ? a.toLowerCase() === b.toLowerCase() : a === b);
   if (existing.length > 0 && samePath(existing[0], normalized)) return;
   const list = existing.filter((p) => !samePath(p, normalized));
   list.unshift(normalized);
-  saveSettings(dataDir, { recentWorkspaces: list.slice(0, 8).join("\n") });
+  saveSettings(dataDir, { recentWorkspaces: list.slice(0, 12).join("\n") });
 }

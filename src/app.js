@@ -8,6 +8,8 @@ const app = new App({ name: "Prompt Enhancer", version: "1.1.0" });
 
 const els = {
   workspaceInput: document.getElementById("workspace-input"),
+  autoWsBtn: document.getElementById("auto-ws-btn"),
+  clearWsBtn: document.getElementById("clear-ws-btn"),
   refreshBtn: document.getElementById("refresh-btn"),
   badges: document.getElementById("workspace-badges"),
   modeBadge: document.getElementById("mode-badge"),
@@ -18,6 +20,7 @@ const els = {
   apiBaseInput: document.getElementById("api-base-input"),
   modelInput: document.getElementById("model-input"),
   apiKeyInput: document.getElementById("api-key-input"),
+  scanRootsInput: document.getElementById("scan-roots-input"),
   saveSettingsBtn: document.getElementById("save-settings-btn"),
   textarea: document.getElementById("prompt-textarea"),
   stateHint: document.getElementById("state-hint"),
@@ -59,6 +62,9 @@ const state = {
   savedWorkbuddyModel: "",
   savedWorkbuddyEffort: "",
   suggestedWorkspaces: [],
+  workspaceMode: "auto", // "auto" | "manual" | "none"
+  workspaceSource: "",
+  lastAutoRefreshAt: 0,
 };
 
 function showToast(msg, isError = false) {
@@ -112,6 +118,19 @@ function renderWorkbuddyStatus(wb) {
   els.wbStatusText.title = wb.cliPath || "";
 }
 
+function shortDirLabel(fullPath, allPaths) {
+  const parts = String(fullPath || "").replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
+  const base = parts[parts.length - 1] || fullPath;
+  const dupCount = allPaths.filter((p) => {
+    const segs = String(p || "").replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
+    return (segs[segs.length - 1] || p).toLowerCase() === base.toLowerCase();
+  }).length;
+  if (dupCount > 1 && parts.length >= 2) {
+    return `${parts[parts.length - 2]}/${base}`;
+  }
+  return base;
+}
+
 function renderSuggestions(list = []) {
   state.suggestedWorkspaces = list;
   const current = els.workspaceInput.value.trim();
@@ -123,14 +142,16 @@ function renderSuggestions(list = []) {
   }
   els.suggestBox.hidden = false;
   els.suggestBox.innerHTML = "";
-  for (const p of usable.slice(0, 5)) {
+  const shown = usable.slice(0, 10);
+  for (const p of shown) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "suggest-chip";
-    btn.textContent = p;
+    btn.textContent = shortDirLabel(p, shown);
     btn.title = p;
     btn.addEventListener("click", () => {
       els.workspaceInput.value = p;
+      state.workspaceMode = "manual";
       state.phase = "idle";
       refreshState();
     });
@@ -316,15 +337,55 @@ async function loadWorkbuddyModels(force = false) {
   }
 }
 
-function renderWorkspaceInfo(scan, settings) {
-  if (scan?.workspacePath && !els.workspaceInput.value) {
+const WORKSPACE_SOURCE_LABELS = {
+  "mcp-roots": "自动 · MCP Roots",
+  input: "手动指定",
+  saved: "已保存默认",
+  recent: "最近使用",
+  cwd: "进程目录",
+};
+
+function getEffectiveWorkspaceArg() {
+  if (state.workspaceMode === "none") return "__NONE__";
+  if (state.workspaceMode === "manual") {
+    return els.workspaceInput.value.trim() || "__NONE__";
+  }
+  return undefined;
+}
+
+function syncWorkspaceActionButtons() {
+  els.autoWsBtn.hidden = state.workspaceMode === "auto";
+  els.clearWsBtn.hidden = state.workspaceMode === "none" && !els.workspaceInput.value.trim();
+}
+
+function renderWorkspaceInfo(scan, settings, workspaceSource) {
+  if (workspaceSource !== undefined) {
+    state.workspaceSource = workspaceSource || "";
+  }
+
+  if (state.workspaceMode === "none") {
+    if (document.activeElement !== els.workspaceInput) {
+      els.workspaceInput.value = "";
+    }
+  } else if (state.workspaceMode === "auto") {
+    if (document.activeElement !== els.workspaceInput) {
+      els.workspaceInput.value = scan?.workspacePath || "";
+    }
+  } else if (scan?.workspacePath && !els.workspaceInput.value) {
     els.workspaceInput.value = scan.workspacePath;
   }
+
+  syncWorkspaceActionButtons();
+
   const chips = [];
   if (scan?.valid) {
+    const srcLabel = WORKSPACE_SOURCE_LABELS[state.workspaceSource];
+    if (srcLabel) chips.push(`来源: ${srcLabel}`);
     if (scan.techStack?.length) chips.push(scan.techStack.slice(0, 3).join(" · "));
     if (scan.ruleFiles?.length) chips.push(`规则: ${scan.ruleFiles.join(", ")}`);
     if (scan.gitChanged?.length) chips.push(`Git 变更: ${scan.gitChanged.length}`);
+  } else if (state.workspaceMode === "none") {
+    chips.push("纯对话模式（不关联本地工作区）");
   } else {
     chips.push("未检测到工作区，请选择下方常用目录或手动填入路径");
   }
@@ -346,6 +407,9 @@ function renderWorkspaceInfo(scan, settings) {
     els.apiKeyInput.placeholder = state.hasApiKey
       ? "已保存（留空则保持不变）"
       : "可选：填写 Gemini 或 OpenAI 兼容 Key";
+    if (document.activeElement !== els.scanRootsInput) {
+      els.scanRootsInput.value = settings.workspaceScanRoots || "";
+    }
 
     if (document.activeElement !== els.wbCliInput) {
       els.wbCliInput.value = settings.workbuddyCliPath || "";
@@ -446,27 +510,32 @@ function updateButtons() {
   els.clearBtn.disabled = !hasText && state.phase === "idle";
 }
 
-async function refreshState() {
+async function refreshState({ silent = false } = {}) {
   try {
     const res = await app.callServerTool({
       name: "app_get_state",
       arguments: {
-        workspacePath: els.workspaceInput.value.trim() || undefined,
+        workspacePath: getEffectiveWorkspaceArg(),
       },
     });
     if (res.isError) {
-      showToast(parseToolJson(res).message || "读取状态失败", true);
+      if (!silent) showToast(parseToolJson(res).message || "读取状态失败", true);
       return;
     }
     const data = parseToolJson(res);
-    if (data.scan?.workspacePath) {
-      els.workspaceInput.value = data.scan.workspacePath;
-    }
-    renderWorkspaceInfo(data.scan, data.settings);
+    renderWorkspaceInfo(data.scan, data.settings, data.workspaceSource);
     updateButtons();
   } catch (err) {
-    showToast(`获取工作区失败: ${err.message}`, true);
+    if (!silent) showToast(`获取工作区失败: ${err.message}`, true);
   }
+}
+
+function maybeAutoRefreshOnReturn() {
+  if (state.workspaceMode !== "auto" || state.busy) return;
+  const now = Date.now();
+  if (now - state.lastAutoRefreshAt < 2000) return;
+  state.lastAutoRefreshAt = now;
+  refreshState({ silent: true });
 }
 
 async function runEnhance(forceFresh = false) {
@@ -499,7 +568,7 @@ async function runEnhance(forceFresh = false) {
       name: "app_enhance_prompt",
       arguments: {
         prompt: raw,
-        workspacePath: els.workspaceInput.value.trim() || undefined,
+        workspacePath: getEffectiveWorkspaceArg(),
       },
     });
     const data = parseToolJson(res);
@@ -546,6 +615,8 @@ app.ontoolinput = (params) => {
   const args = params?.arguments || {};
   if (args.workspacePath) {
     els.workspaceInput.value = args.workspacePath;
+    state.workspaceMode = "manual";
+    syncWorkspaceActionButtons();
   }
   if (args.initialPrompt && !els.textarea.value.trim()) {
     els.textarea.value = args.initialPrompt;
@@ -557,7 +628,7 @@ app.ontoolinput = (params) => {
 app.ontoolresult = (result) => {
   const data = result?.structuredContent;
   if (data?.scan) {
-    renderWorkspaceInfo(data.scan, data.settings || null);
+    renderWorkspaceInfo(data.scan, data.settings || null, data.workspaceSource);
   }
   updateButtons();
 };
@@ -589,7 +660,38 @@ els.regenBtn.addEventListener("click", () => {
   }
 });
 
+els.workspaceInput.addEventListener("input", () => {
+  const trimmed = els.workspaceInput.value.trim();
+  state.workspaceMode = trimmed ? "manual" : "none";
+  syncWorkspaceActionButtons();
+});
+
+els.workspaceInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    refreshState();
+  }
+});
+
+els.autoWsBtn.addEventListener("click", async () => {
+  state.workspaceMode = "auto";
+  await refreshState();
+  showToast("已恢复自动检测工作区");
+});
+
+els.clearWsBtn.addEventListener("click", async () => {
+  state.workspaceMode = "none";
+  els.workspaceInput.value = "";
+  await refreshState();
+  showToast("已切换为纯对话模式（不关联本地工作区）");
+});
+
 els.refreshBtn.addEventListener("click", () => refreshState());
+
+window.addEventListener("focus", maybeAutoRefreshOnReturn);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") maybeAutoRefreshOnReturn();
+});
 
 els.settingsToggle.addEventListener("click", () => {
   els.settingsPanel.hidden = !els.settingsPanel.hidden;
@@ -632,7 +734,7 @@ els.wbModelSelect.addEventListener("change", async () => {
     state.savedWorkbuddyModel = selected;
     state.savedWorkbuddyEffort = nextEffort;
     if (data.settings) {
-      renderWorkspaceInfo(data.scan, data.settings);
+      renderWorkspaceInfo(data.scan, data.settings, data.workspaceSource);
     } else {
       renderWorkbuddyEffort(nextEffort);
     }
@@ -670,7 +772,7 @@ els.wbEffortSelect.addEventListener("change", async () => {
     }
     state.savedWorkbuddyEffort = selected;
     if (data.settings) {
-      renderWorkspaceInfo(data.scan, data.settings);
+      renderWorkspaceInfo(data.scan, data.settings, data.workspaceSource);
     }
     showToast(selected ? `已切换并保存推理强度：${selected}` : "已切换并保存推理强度：默认");
   } catch (err) {
@@ -699,7 +801,8 @@ els.saveSettingsBtn.addEventListener("click", async () => {
         apiBase: els.apiBaseInput.value.trim(),
         model: els.modelInput.value.trim(),
         apiKey: keyInput ? keyInput : "__KEEP__",
-        workspacePath: els.workspaceInput.value.trim(),
+        workspacePath: state.workspaceMode === "none" ? "" : els.workspaceInput.value.trim(),
+        workspaceScanRoots: els.scanRootsInput.value.trim(),
         workbuddyCliPath: els.wbCliInput.value.trim(),
         workbuddyModel: getSelectedWorkbuddyModelValue(),
         workbuddyEffort: els.wbEffortSelect.disabled ? "" : els.wbEffortSelect.value,
@@ -714,7 +817,7 @@ els.saveSettingsBtn.addEventListener("click", async () => {
     }
     els.apiKeyInput.value = "";
     els.wbTokenInput.value = "";
-    renderWorkspaceInfo(data.scan, data.settings);
+    renderWorkspaceInfo(data.scan, data.settings, data.workspaceSource);
     els.settingsPanel.hidden = true;
     showToast("设置已保存");
   } catch (err) {
@@ -730,13 +833,13 @@ els.wbProbeBtn.addEventListener("click", async () => {
     const res = await app.callServerTool({
       name: "app_probe_workbuddy",
       arguments: {
-        workspacePath: els.workspaceInput.value.trim() || undefined,
+        workspacePath: getEffectiveWorkspaceArg(),
         deep: true,
       },
     });
     const data = parseToolJson(res);
     if (data.settings) {
-      renderWorkspaceInfo(data.scan, data.settings);
+      renderWorkspaceInfo(data.scan, data.settings, data.workspaceSource);
     }
     const check = data.workbuddyCheck;
     if (check?.ok) {

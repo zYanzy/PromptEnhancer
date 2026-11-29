@@ -270,8 +270,10 @@
 
     <div class="workspace-box">
       <div class="row">
-        <input id="workspace-input" type="text" placeholder="工作区路径（自动检测，也可手动填入）" />
-        <button id="refresh-btn" class="btn ghost" type="button">刷新</button>
+        <input id="workspace-input" type="text" style="flex:1;min-width:0" placeholder="工作区路径（自动检测，也可手动填入或清空进入纯对话模式）" />
+        <button id="auto-ws-btn" class="btn ghost" style="flex:none" type="button" title="恢复自动检测当前工作区" hidden>自动</button>
+        <button id="clear-ws-btn" class="btn ghost" style="flex:none" type="button" title="切换为纯对话模式（不关联本地工作区）">无工作区</button>
+        <button id="refresh-btn" class="btn ghost" style="flex:none" type="button">刷新</button>
       </div>
       <div id="workspace-badges" class="badges"></div>
       <div id="suggest-box" class="suggest" hidden></div>
@@ -336,6 +338,10 @@
       <div>
         <label class="field-label" for="api-key-input">API Key（仅存本机插件数据目录）</label>
         <input id="api-key-input" type="password" placeholder="可选：填写 Gemini 或 OpenAI 兼容 Key" />
+      </div>
+      <div>
+        <label class="field-label" for="scan-roots-input">常用项目扫描根目录（可选，多个目录用分号 ; 分隔）</label>
+        <input id="scan-roots-input" type="text" placeholder="如：D:\agent workspace\antigravity\projects" />
       </div>
       <div class="row" style="justify-content:flex-end">
         <button id="save-settings-btn" class="btn primary" type="button">保存设置</button>

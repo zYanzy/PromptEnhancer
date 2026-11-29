@@ -308,11 +308,14 @@
         </div>
         <input id="wb-cli-input" type="text" placeholder="CLI 路径（留空自动探测）" />
         <div class="row">
-          <select id="wb-model-select" style="flex:1">
+          <select id="wb-effort-select" style="flex:0 0 112px;width:112px" title="推理强度（随所选模型自动联动）">
+            <option value="">默认强度</option>
+          </select>
+          <select id="wb-model-select" style="flex:1;min-width:0">
             <option value="">跟随 CLI 默认</option>
             <option value="__custom__">自定义模型 ID...</option>
           </select>
-          <button id="wb-models-refresh-btn" class="btn ghost" type="button" title="从本机 CLI 刷新可用模型列表">刷新模型</button>
+          <button id="wb-models-refresh-btn" class="btn ghost" style="flex:none" type="button" title="从本机 CLI 刷新可用模型列表">刷新模型</button>
         </div>
         <input id="wb-model-input" type="text" placeholder="输入自定义模型 ID（如 deepseek-v4.1-flash）" hidden />
         <div class="row">

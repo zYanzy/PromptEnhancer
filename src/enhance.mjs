@@ -62,6 +62,7 @@ export async function enhancePromptChain({
         methodUsed: "workbuddy",
         intent: r.intent,
         model: r.model || cfg.workbuddyModel || "",
+        effort: r.effort || "",
         cliPath: r.cliPath,
         durationMs: r.ms,
         scan,

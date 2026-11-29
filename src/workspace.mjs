@@ -26,6 +26,13 @@ const IGNORE_DIRS = new Set([
   "coverage",
 ]);
 
+export const VALID_WORKBUDDY_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+export function normalizeWorkBuddyEffort(raw) {
+  const val = String(raw || "").trim().toLowerCase();
+  return VALID_WORKBUDDY_EFFORTS.includes(val) ? val : "";
+}
+
 const DEFAULT_SETTINGS = {
   mode: "auto",
   provider: "gemini",
@@ -35,6 +42,7 @@ const DEFAULT_SETTINGS = {
   workspacePath: "",
   workbuddyCliPath: "",
   workbuddyModel: "",
+  workbuddyEffort: "",
   workbuddyTimeoutMs: "",
   workbuddyAuthToken: "",
   recentWorkspaces: "",
@@ -74,7 +82,11 @@ export function saveSettings(dataDir, patch) {
   for (const key of Object.keys(DEFAULT_SETTINGS)) {
     if (patch[key] !== undefined) {
       if ((key === "apiKey" || key === "workbuddyAuthToken") && patch[key] === "__KEEP__") continue;
-      next[key] = typeof patch[key] === "string" ? patch[key].trim() : patch[key];
+      if (key === "workbuddyEffort") {
+        next[key] = normalizeWorkBuddyEffort(patch[key]);
+      } else {
+        next[key] = typeof patch[key] === "string" ? patch[key].trim() : patch[key];
+      }
     }
   }
   fs.writeFileSync(path.join(dataDir, "settings.json"), JSON.stringify(next, null, 2), "utf8");
@@ -91,6 +103,7 @@ export function publicSettings(settings, extra = {}) {
     workspacePath: settings.workspacePath || "",
     workbuddyCliPath: settings.workbuddyCliPath || "",
     workbuddyModel: settings.workbuddyModel || "",
+    workbuddyEffort: normalizeWorkBuddyEffort(settings.workbuddyEffort),
     workbuddyTimeoutMs: settings.workbuddyTimeoutMs || "",
     hasWorkbuddyAuthToken: Boolean(settings.workbuddyAuthToken),
     workbuddy: extra.workbuddy || null,
@@ -1124,11 +1137,18 @@ function readWorkBuddyModelMetaMap() {
       const id = String(m.id ?? m.modelId ?? "").trim();
       if (!id) continue;
       const rawCredit = m.credits ?? m.credit;
+      const rawSupported = Array.isArray(m.reasoning?.supportedEfforts)
+        ? m.reasoning.supportedEfforts.map((e) => normalizeWorkBuddyEffort(e)).filter(Boolean)
+        : [];
+      const supportedEfforts = VALID_WORKBUDDY_EFFORTS.filter((e) => rawSupported.includes(e));
+      const defaultEffort = normalizeWorkBuddyEffort(m.reasoning?.defaultEffort ?? m.reasoning?.effort);
       metaMap.set(id, {
         id,
         name: String(m.name ?? m.displayName ?? m.title ?? "").trim(),
         credit: rawCredit != null ? String(rawCredit).trim() : "",
         isDefault: Boolean(m.default ?? m.isDefault),
+        supportedEfforts,
+        defaultEffort,
       });
     }
   } catch {
@@ -1186,6 +1206,8 @@ export async function probeWorkBuddyModels(settings = {}, { force = false } = {}
       name: meta?.name || "",
       credit: meta?.credit || "",
       isDefault: Boolean(meta?.isDefault),
+      supportedEfforts: meta?.supportedEfforts || [],
+      defaultEffort: meta?.defaultEffort || "",
     };
   });
 
@@ -1411,6 +1433,8 @@ async function runEnhanceWithDescriptor(descriptor, instructions, intent, cwd, s
   ];
   const model = String(settings.workbuddyModel || "").trim();
   if (model) args.push("--model", model);
+  const effort = normalizeWorkBuddyEffort(settings.workbuddyEffort);
+  if (effort) args.push("--effort", effort);
 
   const res = await runWorkBuddyCli(descriptor, args, {
     stdin: instructions,
@@ -1459,7 +1483,7 @@ async function runEnhanceWithDescriptor(descriptor, instructions, intent, cwd, s
   }
 
   const reportedModel = extractCliModel(res.stdout) || model || "";
-  return { prompt: text, intent, model: reportedModel, cliPath: descriptor.cliPath, ms: res.ms };
+  return { prompt: text, intent, model: reportedModel, effort, cliPath: descriptor.cliPath, ms: res.ms };
 }
 
 /**

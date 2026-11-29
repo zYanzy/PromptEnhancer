@@ -34,6 +34,7 @@ const els = {
   wbDot: document.getElementById("wb-dot"),
   wbStatusText: document.getElementById("wb-status-text"),
   wbCliInput: document.getElementById("wb-cli-input"),
+  wbEffortSelect: document.getElementById("wb-effort-select"),
   wbModelSelect: document.getElementById("wb-model-select"),
   wbModelsRefreshBtn: document.getElementById("wb-models-refresh-btn"),
   wbModelInput: document.getElementById("wb-model-input"),
@@ -56,6 +57,7 @@ const state = {
   workbuddyModels: [],
   loadingModels: false,
   savedWorkbuddyModel: "",
+  savedWorkbuddyEffort: "",
   suggestedWorkspaces: [],
 };
 
@@ -155,6 +157,92 @@ function getSelectedWorkbuddyModelValue() {
     : els.wbModelSelect.value;
 }
 
+const ALL_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const FALLBACK_EFFORTS = ["minimal", "low", "medium", "high"];
+const EFFORT_LABELS = {
+  minimal: "极低 (minimal)",
+  low: "低 (low)",
+  medium: "中 (medium)",
+  high: "高 (high)",
+  xhigh: "极高 (xhigh)",
+  max: "最高 (max)",
+};
+
+function resolveActiveWorkbuddyModelMeta() {
+  const val = els.wbModelSelect.value;
+  if (val === "") {
+    return state.workbuddyModels.find((m) => m.isDefault) || null;
+  }
+  const targetId = val === "__custom__" ? els.wbModelInput.value.trim() : val;
+  if (!targetId) return null;
+  return state.workbuddyModels.find((m) => m.id === targetId) || null;
+}
+
+function getEffortSpecForModel(meta) {
+  if (meta && Array.isArray(meta.supportedEfforts) && meta.supportedEfforts.length === 1) {
+    const fixed = meta.supportedEfforts[0];
+    return {
+      locked: true,
+      fixedEffort: fixed,
+      options: [],
+      defaultEffort: meta.defaultEffort || fixed,
+    };
+  }
+  if (meta && Array.isArray(meta.supportedEfforts) && meta.supportedEfforts.length > 1) {
+    return {
+      locked: false,
+      options: meta.supportedEfforts,
+      defaultEffort: meta.defaultEffort || "",
+    };
+  }
+  if (meta) {
+    return {
+      locked: false,
+      options: FALLBACK_EFFORTS,
+      defaultEffort: meta.defaultEffort || "",
+    };
+  }
+  return {
+    locked: false,
+    options: ALL_EFFORTS,
+    defaultEffort: "",
+  };
+}
+
+function renderWorkbuddyEffort(currentEffort) {
+  const spec = getEffortSpecForModel(resolveActiveWorkbuddyModelMeta());
+  const select = els.wbEffortSelect;
+  select.innerHTML = "";
+
+  if (spec.locked) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = `固定: ${spec.fixedEffort}`;
+    select.appendChild(opt);
+    select.value = "";
+    select.disabled = true;
+    select.title = `当前模型仅支持固定推理强度（${spec.fixedEffort}），不可切换`;
+    return;
+  }
+
+  select.disabled = false;
+  select.title = "推理强度（随所选模型自动联动）";
+
+  const defOpt = document.createElement("option");
+  defOpt.value = "";
+  defOpt.textContent = spec.defaultEffort ? `默认 (${spec.defaultEffort})` : "默认强度";
+  select.appendChild(defOpt);
+
+  for (const eff of spec.options) {
+    const opt = document.createElement("option");
+    opt.value = eff;
+    opt.textContent = EFFORT_LABELS[eff] || eff;
+    select.appendChild(opt);
+  }
+
+  select.value = currentEffort && spec.options.includes(currentEffort) ? currentEffort : "";
+}
+
 function renderWorkbuddyModels(models, currentValue) {
   const list = Array.isArray(models) ? models : [];
   state.workbuddyModels = list;
@@ -196,6 +284,7 @@ function renderWorkbuddyModels(models, currentValue) {
     els.wbModelInput.value = currentValue;
   }
   syncCustomModelInputVisibility();
+  renderWorkbuddyEffort(state.savedWorkbuddyEffort);
 }
 
 async function loadWorkbuddyModels(force = false) {
@@ -262,11 +351,14 @@ function renderWorkspaceInfo(scan, settings) {
       els.wbCliInput.value = settings.workbuddyCliPath || "";
     }
     state.savedWorkbuddyModel = settings.workbuddyModel || "";
+    state.savedWorkbuddyEffort = settings.workbuddyEffort || "";
     if (Array.isArray(settings.workbuddyModels) && settings.workbuddyModels.length) {
       state.workbuddyModels = settings.workbuddyModels;
     }
     if (document.activeElement !== els.wbModelSelect && document.activeElement !== els.wbModelInput) {
       renderWorkbuddyModels(state.workbuddyModels, state.savedWorkbuddyModel);
+    } else if (document.activeElement !== els.wbEffortSelect) {
+      renderWorkbuddyEffort(state.savedWorkbuddyEffort);
     }
     if (document.activeElement !== els.wbTimeoutInput) {
       els.wbTimeoutInput.value = settings.workbuddyTimeoutMs || "";
@@ -426,7 +518,8 @@ async function runEnhance(forceFresh = false) {
     }
     if (data.methodUsed === "workbuddy") {
       const intentLabel = { question: "问答排查", build: "开发修复", refactor: "重构", general: "通用" };
-      const meta = [data.model, intentLabel[data.intent] || "通用"].filter(Boolean).join(" · ");
+      const effortTag = data.effort ? `effort:${data.effort}` : "";
+      const meta = [data.model, effortTag, intentLabel[data.intent] || "通用"].filter(Boolean).join(" · ");
       showToast(`已通过 WorkBuddy 完成增强（${meta}）`);
     } else if (data.methodUsed === "llm") {
       showToast(
@@ -509,15 +602,26 @@ els.wbModelSelect.addEventListener("change", async () => {
   syncCustomModelInputVisibility();
   const selected = els.wbModelSelect.value;
   if (selected === "__custom__") {
+    renderWorkbuddyEffort(state.savedWorkbuddyEffort);
     els.wbModelInput.focus();
     return;
   }
 
+  const spec = getEffortSpecForModel(resolveActiveWorkbuddyModelMeta());
+  const nextEffort =
+    !spec.locked && state.savedWorkbuddyEffort && spec.options.includes(state.savedWorkbuddyEffort)
+      ? state.savedWorkbuddyEffort
+      : "";
+
   els.wbModelSelect.disabled = true;
+  els.wbEffortSelect.disabled = true;
   try {
     const res = await app.callServerTool({
       name: "app_save_settings",
-      arguments: { workbuddyModel: selected },
+      arguments: {
+        workbuddyModel: selected,
+        workbuddyEffort: nextEffort,
+      },
     });
     const data = parseToolJson(res);
     if (res.isError) {
@@ -526,8 +630,11 @@ els.wbModelSelect.addEventListener("change", async () => {
       return;
     }
     state.savedWorkbuddyModel = selected;
+    state.savedWorkbuddyEffort = nextEffort;
     if (data.settings) {
       renderWorkspaceInfo(data.scan, data.settings);
+    } else {
+      renderWorkbuddyEffort(nextEffort);
     }
     showToast(selected ? `已切换并保存模型：${selected}` : "已切换并保存：跟随 CLI 默认");
   } catch (err) {
@@ -535,6 +642,44 @@ els.wbModelSelect.addEventListener("change", async () => {
     renderWorkbuddyModels(state.workbuddyModels, state.savedWorkbuddyModel);
   } finally {
     els.wbModelSelect.disabled = false;
+    if (!getEffortSpecForModel(resolveActiveWorkbuddyModelMeta()).locked) {
+      els.wbEffortSelect.disabled = false;
+    }
+  }
+});
+
+els.wbModelInput.addEventListener("input", () => {
+  const current = els.wbEffortSelect.disabled ? state.savedWorkbuddyEffort : els.wbEffortSelect.value;
+  renderWorkbuddyEffort(current);
+});
+
+els.wbEffortSelect.addEventListener("change", async () => {
+  if (els.wbEffortSelect.disabled) return;
+  const selected = els.wbEffortSelect.value;
+  els.wbEffortSelect.disabled = true;
+  try {
+    const res = await app.callServerTool({
+      name: "app_save_settings",
+      arguments: { workbuddyEffort: selected },
+    });
+    const data = parseToolJson(res);
+    if (res.isError) {
+      showToast(data.message || "切换推理强度保存失败", true);
+      renderWorkbuddyEffort(state.savedWorkbuddyEffort);
+      return;
+    }
+    state.savedWorkbuddyEffort = selected;
+    if (data.settings) {
+      renderWorkspaceInfo(data.scan, data.settings);
+    }
+    showToast(selected ? `已切换并保存推理强度：${selected}` : "已切换并保存推理强度：默认");
+  } catch (err) {
+    showToast(`切换推理强度保存失败: ${err.message}`, true);
+    renderWorkbuddyEffort(state.savedWorkbuddyEffort);
+  } finally {
+    if (!getEffortSpecForModel(resolveActiveWorkbuddyModelMeta()).locked) {
+      els.wbEffortSelect.disabled = false;
+    }
   }
 });
 
@@ -557,6 +702,7 @@ els.saveSettingsBtn.addEventListener("click", async () => {
         workspacePath: els.workspaceInput.value.trim(),
         workbuddyCliPath: els.wbCliInput.value.trim(),
         workbuddyModel: getSelectedWorkbuddyModelValue(),
+        workbuddyEffort: els.wbEffortSelect.disabled ? "" : els.wbEffortSelect.value,
         workbuddyTimeoutMs: els.wbTimeoutInput.value.trim(),
         workbuddyAuthToken: tokenInput ? tokenInput : "__KEEP__",
       },

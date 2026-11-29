@@ -201,6 +201,7 @@ registerAppTool(
       workspacePath: z.string().optional(),
       workbuddyCliPath: z.string().optional(),
       workbuddyModel: z.string().optional(),
+      workbuddyEffort: z.enum(["", "minimal", "low", "medium", "high", "xhigh", "max"]).optional(),
       workbuddyTimeoutMs: z.string().optional(),
       workbuddyAuthToken: z.string().optional(),
     },
@@ -346,6 +347,7 @@ registerAppTool(
     };
     if (result.intent) structuredContent.intent = result.intent;
     if (result.model) structuredContent.model = result.model;
+    if (result.effort) structuredContent.effort = result.effort;
     if (result.cliPath) structuredContent.cliPath = result.cliPath;
     if (result.durationMs) structuredContent.durationMs = result.durationMs;
 

@@ -866,10 +866,12 @@
     try {
       // Prefer the workspace of *this* window: the daemon's settings can be empty
       // (or belong to another window), while the page always knows its project.
+      // A pure chat must opt out explicitly; otherwise the sidecar falls back to
+      // its configured or most recently used workspace.
       var ws = detectWorkspace();
       var data = await post("/enhance", {
         prompt: prompt,
-        workspacePath: cfg.workspacePath || ws.path || "",
+        workspacePath: ws.has ? cfg.workspacePath || ws.path || "" : "__NONE__",
       });
       var written = await writeComposer(el, data.enhancedPrompt || "");
       if (!written) throw new Error("已生成增强结果，但写入输入框失败");

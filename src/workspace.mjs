@@ -24,6 +24,8 @@ const IGNORE_DIRS = new Set([
   ".turbo",
   ".cache",
   "coverage",
+  "_debug",
+  ".workbuddy",
 ]);
 
 export const VALID_WORKBUDDY_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];

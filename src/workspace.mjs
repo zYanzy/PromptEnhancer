@@ -632,7 +632,7 @@ function buildRewriteSystemPrompt(rawPrompt = "") {
     "# 输出",
     "先输出 <invariants> 块，逐条列出你识别到的不可变约束（此块仅供内部校验，不展示给用户）。",
     "再输出 <rewritten> 块，只含改写后的提示词正文（不要用 ``` 包裹整段，不要在标签外添加开场白或解释）。",
-    "若有必要补全或假设，可在 <rewritten> 末尾以「假设：」列出，最多 3 条；无假设则不写。",
+    "严禁在正文末尾附加「假设：」「备注：」「说明：」等额外段落，不输出任何假设列表。",
   ].join("\n");
 }
 
@@ -1413,6 +1413,8 @@ export function cleanEnhancedText(text) {
   // Drop a leading meta line such as "以下是为您改写的提示词：" / "Here is the prompt:".
   out = out.replace(/^(?:以下|下面|这是)[^\n]{0,24}(?:提示词|prompt)[^\n]{0,8}[:：]\s*\n+/i, "");
   out = out.replace(/^(?:here(?:'s| is)[^\n]{0,40}(?:prompt)[^\n]{0,8}[:：])\s*\n+/i, "");
+  // Drop a trailing "假设：..." section if the model still appends one.
+  out = out.replace(/(?:\r?\n){1,2}(?:(?:#+\s*|\*\*)?假设(?:\*\*)?\s*[:：][\s\S]*)$/, "");
   return out.trim();
 }
 

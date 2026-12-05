@@ -801,7 +801,7 @@ els.saveSettingsBtn.addEventListener("click", async () => {
         apiBase: els.apiBaseInput.value.trim(),
         model: els.modelInput.value.trim(),
         apiKey: keyInput ? keyInput : "__KEEP__",
-        workspacePath: state.workspaceMode === "none" ? "" : els.workspaceInput.value.trim(),
+        workspacePath: state.workspaceMode === "manual" ? els.workspaceInput.value.trim() : "",
         workspaceScanRoots: els.scanRootsInput.value.trim(),
         workbuddyCliPath: els.wbCliInput.value.trim(),
         workbuddyModel: getSelectedWorkbuddyModelValue(),

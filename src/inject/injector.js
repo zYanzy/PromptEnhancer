@@ -871,7 +871,7 @@
       var ws = detectWorkspace();
       var data = await post("/enhance", {
         prompt: prompt,
-        workspacePath: ws.has ? cfg.workspacePath || ws.path || "" : "__NONE__",
+        workspacePath: ws.has ? ws.path || cfg.workspacePath || "" : "__NONE__",
       });
       var written = await writeComposer(el, data.enhancedPrompt || "");
       if (!written) throw new Error("已生成增强结果，但写入输入框失败");

@@ -53,7 +53,17 @@ export async function enhancePromptChain({
 
   // 1) WorkBuddy CLI (consumes the local WorkBuddy quota, best context grounding)
   const wantWorkBuddy = mode === "workbuddy" || mode === "auto";
-  if (wantWorkBuddy && !(mode === "auto" && shouldSkipWorkBuddy())) {
+  if (wantWorkBuddy) {
+    if (mode === "auto" && shouldSkipWorkBuddy()) {
+      return {
+        ok: false,
+        code: "workbuddy_unavailable",
+        message: "当前未能使用 WorkBuddy，未进行提示词强化。",
+        detail: "",
+        durationMs: Date.now() - startedAt,
+        scan,
+      };
+    }
     try {
       const r = await enhanceWithWorkBuddy(prompt, scan, cfg);
       return {
@@ -70,13 +80,17 @@ export async function enhancePromptChain({
       };
     } catch (err) {
       const code = err instanceof WorkBuddyError ? err.code : "workbuddy_error";
-      const message = err?.message || String(err);
-      const detail = err?.detail || "";
-      fallback = { from: "workbuddy", code, message, detail };
-      console.error(`[prompt-enhancer] workbuddy backend failed (${code}): ${message}`);
-      if (mode === "workbuddy") {
-        return { ok: false, code, message, detail, durationMs: Date.now() - startedAt, scan };
-      }
+      const reason = err?.message || String(err);
+      const detail = err?.detail || reason;
+      console.error(`[prompt-enhancer] workbuddy backend failed (${code}): ${reason}`);
+      return {
+        ok: false,
+        code,
+        message: "当前未能使用 WorkBuddy，未进行提示词强化。",
+        detail,
+        durationMs: Date.now() - startedAt,
+        scan,
+      };
     }
   }
 
